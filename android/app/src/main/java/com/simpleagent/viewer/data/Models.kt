@@ -286,6 +286,8 @@ data class SearchFileView(
 @Serializable
 data class SearchView(
     val pattern: String = "",
+    /** 实际搜索的根目录（没显式传 path 时是会话工作目录）。 */
+    val root: String = "",
     val files: List<SearchFileView> = emptyList(),
     @SerialName("file_count") val fileCount: Int = 0,
     @SerialName("hit_count") val hitCount: Int = 0,
@@ -387,4 +389,22 @@ data class ProviderChoice(
     val models: List<String> = emptyList(),
     val labels: Map<String, String> = emptyMap(),
     val efforts: Map<String, List<String>> = emptyMap(),
+)
+
+/**
+ * 当前连接走的路线（由 Go 侧探测后给出）。
+ *
+ * link：tailcat / lan / relay（空 = 没连）
+ * kind：direct（打洞成功）/ derp（经中转）/ 空（非 tailcat 链路）
+ * region：中转时的 DERP 区域码
+ * rttMs：这次探测的往返毫秒
+ */
+@Serializable
+data class NetPathInfo(
+    val link: String = "",
+    val kind: String = "",
+    val region: String = "",
+    val endpoint: String = "",
+    @SerialName("rtt_ms") val rttMs: Long = 0,
+    val error: String = "",
 )

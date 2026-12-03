@@ -5,6 +5,7 @@
 #   pwsh -File scripts/dev-agent.ps1 -ListenAddr 0.0.0.0:7900
 #   pwsh -File scripts/dev-agent.ps1 -Listen:$false          不监听
 #   pwsh -File scripts/dev-agent.ps1 -NoRelay                只本地跑
+#   pwsh -File scripts/dev-agent.ps1 -Tailcat:$false         不开 tailcat
 #
 # 更新二进制的办法：**杀掉当前的 simple-agent 进程**（任务管理器、
 # `taskkill /IM simple-agent.exe /F`，或在这个窗口按 Ctrl+C 停脚本后重开）。
@@ -29,6 +30,9 @@ param(
     [string]$ListenAddr = "",
     # 是否启用 TLS（mTLS 的前提）。**默认开**，想退回明文用 -TLS:$false。
     [switch]$TLS = $true,
+    # 是否启用 tailcat（跨网直连，不要公网 relay）。**默认开**。
+    # 地址由密钥文件固定，写在 <data_dir>	ailcatddress.txt。
+    [switch]$Tailcat = $true,
     # 两次重启之间的等待秒数
     [int]$RestartDelaySeconds = 5,
     # 传给执行端的额外参数
@@ -75,6 +79,9 @@ while ($true) {
     $childArgs += "-Listen:`$$($Listen.ToString().ToLower())"
     if ($ListenAddr) { $childArgs += @("-ListenAddr", $ListenAddr) }
     $childArgs += "-TLS:`$$($TLS.ToString().ToLower())"
+    # 与 -Listen/-TLS 同理：显式传值，否则循环上写的 -Tailcat:$false 会被
+    # 子脚本的默认值 $true 悄悄覆盖。
+    $childArgs += "-Tailcat:`$$($Tailcat.ToString().ToLower())"
     if ($ExtraArgs) { $childArgs += @("-ExtraArgs", ($ExtraArgs -join ",")) }
 
     $startedAt = Get-Date

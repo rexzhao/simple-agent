@@ -3,7 +3,8 @@
 > 状态：**评审中**（已按评审意见修订 D1–D4，见文末「修订记录」；用户确认后再开工）
 >
 > 相关文档：`docs/go-rebuild-plan.md`（实现现状与 §12 决策记录）、
-> `docs/persistence-design.md`（JSONL 事件日志）、`docs/ui-redesign-plan.md`（界面）
+> `docs/persistence-design.md`（JSONL 事件日志）、`docs/ui-redesign-plan.md`（界面）、
+> **`docs/tailcat.md`（第三条传输层：不要 relay、直接记执行端地址）**
 >
 > 本文里标「用户」的是用户已经明确拍板的决定（见 §0.2），标「建议」的是我提出、
 > 需要评审/用户确认的点（汇总在 §11）。

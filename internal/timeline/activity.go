@@ -283,6 +283,18 @@ var argSummaryKeys = []string{
 	"url", "file_path", "path", "target", "content",
 }
 
+// searchScopeKeys 是**检索类工具**（grep/glob）的"搜索范围"参数。
+//
+// 与 argSummaryKeys 分开：那里是"要执行什么"的**内容**（pattern/query），
+// 这里回答的是"在哪儿搜"。grep/glob 只显示 pattern 时，用户看不出
+// 这次搜索是全工作区还是某个子目录 —— 得点开、还得去数文件路径才猜得到。
+var searchScopeKeys = []string{"path", "include"}
+
+// IsSearchTool 报告这个工具是不是"有内容 + 搜索范围"两个维度。
+func IsSearchTool(name string) bool {
+	return name == "grep" || name == "glob"
+}
+
 // ToolArgSummary 生成工具调用的一行参数摘要。
 //
 // 参数还在流式接收时也要能显示（dsh 同样边收边显示），所以除了完整的 args
@@ -298,6 +310,40 @@ func ToolArgSummary(data map[string]any) string {
 	if raw := stringOf(data, "raw_args"); raw != "" {
 		if value := partialArgValue(raw); value != "" {
 			return ClipLine(value, 60)
+		}
+	}
+	return ""
+}
+
+// SearchScopeText 生成检索类工具的一行"搜索范围"（path · include）。
+//
+// 单独一个函数（而不是塞进 ToolArgSummary）是因为**只有检索类工具**有
+// "在哪儿搜"这一维：read 的 file_path 就是它全部的内容，bash 的 workdir
+// 本来就是"可选的补充"。把它们混进通用摘要只会让别的工具多出噪音。
+//
+// include（`*.go` 这种过滤）跟在路径后面：它同样决定"搜了什么"，
+// 只显示路径会让人以为整个目录都扫过了。
+func SearchScopeText(data map[string]any) string {
+	if args, ok := data["args"].(map[string]any); ok {
+		var parts []string
+		for _, key := range searchScopeKeys {
+			if value, ok := args[key].(string); ok && strings.TrimSpace(value) != "" {
+				parts = append(parts, value)
+			}
+		}
+		if len(parts) > 0 {
+			return ClipLine(strings.Join(parts, " · "), 60)
+		}
+	}
+	if raw := stringOf(data, "raw_args"); raw != "" {
+		var parts []string
+		for _, key := range searchScopeKeys {
+			if value := jsonValueFor(raw, key); strings.TrimSpace(value) != "" {
+				parts = append(parts, value)
+			}
+		}
+		if len(parts) > 0 {
+			return ClipLine(strings.Join(parts, " · "), 60)
 		}
 	}
 	return ""

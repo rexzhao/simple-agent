@@ -617,11 +617,11 @@ type App struct {
 	childOpen map[string]bool
 	// pendingFingerprint 是等待用户确认的 relay 证书指纹（见 fingerprint.go）。
 	pendingFingerprint *pendingFingerprint
-	// viewerTrust 是执行端信任体系的界面适配器（见 viewertrust.go）。
+	// approvalSelected 是用户在侧栏列表里点开的那条待确认事项（空 = 没打开）。
 	//
-	// 为 nil 表示当前进程不是执行端、或者没开 --listen —— 那种情况下
-	// 没有"别人要连进来"这回事。
-	viewerTrust ViewerTrust
+	// 用 ID 而不是索引：列表会随连接增删变化，索引会指错人。
+	// **不清空**当用户关掉对话框时 —— 他还能再点同一行重新打开。
+	approvalSelected string
 	// peerConfirmer 是 viewer 连接对端时的指纹确认界面（见 peerconfirm.go）。
 	//
 	// 与上面 viewerTrust 方向相反：那个是"验证来连我的"，这个是"验证我要连的"。
@@ -1341,7 +1341,7 @@ func (a *App) View(c *ui.Context) {
 	})
 	a.confirmDialogs(c)
 	a.fingerprintDialog(c)
-	a.viewerTrustDialog(c)
+	a.approvalDialog(c)
 	a.peerConfirmDialog(c)
 }
 
@@ -2866,7 +2866,7 @@ func (a *App) partView(c *ui.Context, chat *conversation.ChatEntry, partIndex in
 				ui.Text(c, truncateRunes(desc, 48)).FontSize(12).
 					TextColor(theme.Text).MaxLines(1)
 			}
-			if summary := toolArgSummary(data); summary != "" {
+			if summary := toolRowSummary(name, data, resultData); summary != "" {
 				// 摘要（文件名/命令）不 Grow：让后面的 +/- 紧跟在它后面，
 				// 而不是被推到行尾（用户要求"edit 的 +/- 紧跟文件名后面"）。
 				//

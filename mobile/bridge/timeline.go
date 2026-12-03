@@ -455,7 +455,7 @@ func (c *Client) processSteps(item timeline.Item, streaming, idle bool, busy dri
 			step := ProcessStep{
 				Kind: "tool", ToolID: id, ToolName: stringField(data, "name"),
 				ToolTitle: toolTitle(stringField(data, "name")),
-				Args:      toolArgsText(data),
+				Args:      toolArgsText(stringField(data, "name"), data),
 			}
 			if result, ok := results[id]; ok {
 				seen[id] = true
@@ -522,6 +522,12 @@ func applyToolResult(step *ProcessStep, part message.Part) {
 			step.Description = desc
 		}
 	}
+	// 没显式传 path 时，搜索范围只有**结果**里才有（工具记下实际根目录）。
+	// 卡片标题行的摘要就用它，Android 端才说得清"在哪儿搜的"。
+	if step.Search != nil && step.Search.Root != "" &&
+		!strings.Contains(step.Args, "path:") {
+		step.Args = strings.TrimPrefix("path: "+step.Search.Root+"\n"+step.Args, "\n")
+	}
 	if pending, ok := data["pending"].(bool); ok && pending {
 		step.Pending = true
 		return
@@ -557,14 +563,26 @@ func decodeStepDiff(data map[string]any) *FileDiffView {
 }
 
 // toolArgsText 把工具参数转成可读文本（对象则逐行 key: value）。
-func toolArgsText(data map[string]any) string {
+//
+// grep/glob 的**搜索范围**（path / include）放在最前面：Android 端的卡片
+// 标题行显示的是 Args 的第一行，而范围恰恰是"这次在哪儿搜"的答案 ——
+// 排在 pattern 后面就永远被折进省略号里了。
+func toolArgsText(name string, data map[string]any) string {
+	text := ""
 	if args, ok := data["args"].(map[string]any); ok && len(args) > 0 {
-		return joinArgs(args)
+		text = joinArgs(args)
+	} else if raw := stringField(data, "raw_args"); raw != "" {
+		text = raw
 	}
-	if raw := stringField(data, "raw_args"); raw != "" {
-		return raw
+	if text == "" || !timeline.IsSearchTool(name) {
+		return text
 	}
-	return ""
+	// 已经有结构化检索结果时，卡片正文是按文件分组画的，
+	// 参数区的第一行给"在哪儿搜"比重复 pattern 有用。
+	if scope := timeline.SearchScopeText(data); scope != "" && !strings.HasPrefix(text, "path:") {
+		return "path: " + scope + "\n" + text
+	}
+	return text
 }
 
 // joinArgs 把参数对象拼成 "key: value" 的多行文本（键顺序稳定，便于阅读）。

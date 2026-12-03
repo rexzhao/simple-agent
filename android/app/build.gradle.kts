@@ -180,7 +180,11 @@ val bindGoKernel = tasks.register<Exec>("bindGoKernel") {
         // 这个参数把对齐改成 16 KB；只影响段对齐，不影响功能。
         // 改这里的同时要改 scripts/build-android.sh 和 build-android.ps1，
         // 三处都是 gomobile bind 的入口。
-        "-ldflags=-extldflags=-Wl,-z,max-page-size=16384",
+        //
+        // -s -w：去掉符号表与 DWARF。tailcat（tailscale+gvisor）进来后一个 ABI
+        // 的 .so 就有 46 MB，带上符号的 APK 是 198 MB；去掉后 .so 约 25 MB。
+        // 代价是崩溃栈里只有地址、没有函数名。
+        "-ldflags=-s -w -extldflags=-Wl,-z,max-page-size=16384",
         // 先写临时文件再替换：gomobile 会先**清空** -o 指定的文件再写入，
         // 直接指向 libs/bridge.aar 的话，Gradle 有概率读到 0 字节的 AAR
         // （表现为 "zip file is empty"，或 APK 里没有 libgojni.so）。

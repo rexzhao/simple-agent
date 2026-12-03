@@ -13,8 +13,14 @@
 #   pwsh -File scripts/start-agent.ps1 -ListenAddr 0.0.0.0:7900
 #   pwsh -File scripts/start-agent.ps1 -NoRelay                   # 只本地跑
 #   pwsh -File scripts/start-agent.ps1 -TLS:$false                # 退回明文
+#   pwsh -File scripts/start-agent.ps1 -Tailcat:$false            # 不开 tailcat
 #
-# 默认：注册 relay + 局域网直连（随机端口）+ TLS（mTLS）。
+# 默认：注册 relay + 局域网直连（随机端口）+ TLS（mTLS）+ tailcat（跨网）。
+#
+# 三条入口互不排斥，都是为了"让展示端连得上"，按场景各管一段：
+#   relay     有公网服务器时最省心；也是唯一能"列出所有执行端"的
+#   --listen  同一 WiFi 直连，最快，不依赖外网
+#   --tailcat 跨网直连（不要公网服务器、不开入站端口），打不通时走公共 DERP
 
 param(
     # relay 地址；留空表示从 relay.json 读（没读过就只本地跑）
@@ -39,6 +45,16 @@ param(
     # 想退回明文用 -TLS:$false —— 但注意加密与明文**严格隔离**：
     # 明文的执行端只能被明文的 viewer 连，反之亦然。
     [switch]$TLS = $true,
+    # tailcat 传输（**默认开**）。
+    #
+    # 开了之后执行端会打印一串 tc… 地址（也写到
+    # %APPDATA%\simple-agent\tailcat\address.txt），展示端把它填进
+    # --connect 就能跨网连，不需要公网 relay、不开放任何入站端口。
+    #
+    # 关掉用 -Tailcat:$false（例如只在局域网里用，不想让它去连 DERP）。
+    [switch]$Tailcat = $true,
+    # 只打印最终参数然后退出（不编译、不启动）。改参数拼接时用它可以先确认。
+    [switch]$PrintArgs,
     # 传给执行端的额外参数
     [string[]]$ExtraArgs = @()
 )
@@ -132,7 +148,29 @@ try {
         Write-Host "加密：已启用 TLS（首次会自签生成证书）" -ForegroundColor Cyan
     }
 
-    $allArgs = $relayArgs + $listenArgs + $ExtraArgs
+    # ---- tailcat（跨网，不用公网 relay）----
+    #
+    # 与 --listen 是**两条独立入口**（程序里也是这么实现的）：可以同时开，
+    # 同一 WiFi 走局域网直连、跨网走 tailcat，谁快谁生效。
+    #
+    # 口令复用同一个 --token（执行端的 hello 校验只有一套）：
+    # 展示端连接时也要给同一个，否则隧道通了也会被拒绝，表现是
+    # "连上了但没有会话列表"。
+    $tailcatArgs = @()
+    if ($Tailcat) {
+        $tailcatArgs += "--tailcat"
+        $tokenShown = "未设置 token，执行端等于无认证"
+        if ($token) { $tokenShown = "已带 token" }
+        $addrFile = Join-Path (Join-Path $dataDir "tailcat") "address.txt"
+        Write-Host "tailcat：已启用（$tokenShown），地址见启动日志与 $addrFile" -ForegroundColor Cyan
+    }
+
+    $allArgs = $relayArgs + $listenArgs + $tailcatArgs + $ExtraArgs
+
+    if ($PrintArgs) {
+        Write-Host ($allArgs -join ' ')
+        exit 0
+    }
 
     # ---- 编译 ----
     Write-Host ""
@@ -148,6 +186,19 @@ try {
     $info = Get-Item $exe
     Write-Host ("编译完成：{0:N1} MB  {1:HH:mm:ss}" -f ($info.Length / 1MB), $info.LastWriteTime) -ForegroundColor Green
     Write-Host "  参数：$($allArgs -join ' ')" -ForegroundColor DarkGray
+
+    # tailcat 地址**由密钥决定**，不联网就能算出来（--tc-print-address 只读密钥）。
+    # 每次启动都打一遍：地址变了会立刻看出来（变 = 密钥被删过/换了 --tc-key）。
+    if ($Tailcat) {
+        $pinned = $null
+        try { $pinned = (& $exe --tc-print-address 2>$null) } catch { }
+        if ($LASTEXITCODE -eq 0 -and $pinned) {
+            Write-Host "  tailcat 地址（固定）：$pinned" -ForegroundColor Green
+            Write-Host "  展示端：simple-agent --connect $pinned --token <口令>" -ForegroundColor DarkGray
+        } else {
+            Write-Host "  tailcat 地址：还没有密钥，本次启动会生成，之后就固定了" -ForegroundColor Yellow
+        }
+    }
 
     # ---- 启动 ----
     #

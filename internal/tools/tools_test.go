@@ -391,8 +391,45 @@ func TestGrepGroupsByFileWithLineNumbers(t *testing.T) {
 	}
 }
 
-func TestTodoWriteReplacesList(t *testing.T) {
+// 检索结果要带上**实际搜索的根目录**：调用方没传 path 时，界面无从得知
+// 这次是全工作区搜的还是子目录搜的（用户反馈"grep 只显示搜索内容"）。
+func TestSearchInfoCarriesRoot(t *testing.T) {
 	tc := newCtx(t, false)
+	writeFile(t, tc.Workspace(), "src/main.rs", "fn main() {}\n")
+	writeFile(t, tc.Workspace(), "docs/guide.md", "fn main\n")
+
+	rootOf := func(name string, args tools.Args) string {
+		result, err := runTool(t, tc, name, args)
+		if err != nil {
+			t.Fatalf("%s 应成功：%v", name, err)
+		}
+		if result.Search == nil {
+			t.Fatalf("%s 应带结构化检索结果", name)
+		}
+		return result.Search.Root
+	}
+
+	// 默认根目录 = 工作区：显示成一个能读懂的词，而不是孤零零的 "."
+	for _, name := range []string{"grep", "glob"} {
+		args := tools.Args{"pattern": "main"}
+		if name == "glob" {
+			args = tools.Args{"pattern": "**/*.rs"}
+		}
+		if root := rootOf(name, args); root != "整个工作区" {
+			t.Fatalf("%s 默认根目录应显示为整个工作区，实际 %q", name, root)
+		}
+	}
+
+	// 显式 path：给最后一段，折叠行才放得下
+	if root := rootOf("grep", tools.Args{"pattern": "main", "path": "docs"}); root != "docs" {
+		t.Fatalf("显式 path 的根目录应为 docs，实际 %q", root)
+	}
+	if root := rootOf("glob", tools.Args{"pattern": "*.rs", "path": "src"}); root != "src" {
+		t.Fatalf("显式 path 的根目录应为 src，实际 %q", root)
+	}
+}
+
+func TestTodoWriteReplacesList(t *testing.T) {	tc := newCtx(t, false)
 	out := mustOutput(t, tc, "todo_write", tools.Args{"todos": []any{
 		map[string]any{"content": "读代码", "status": "completed"},
 		map[string]any{"content": "改实现", "status": "in_progress"},

@@ -80,6 +80,7 @@ func globRun(ctx context.Context, args Args, tc *ToolContext) (ToolReturn, error
 	// 结构化副本：glob 每个文件一条（没有行内容）。
 	search := &SearchInfo{
 		Pattern:   pattern,
+		Root:      searchRootLabel(tc, root),
 		FileCount: len(matches),
 		HitCount:  len(matches),
 		Truncated: len(matches) >= maxGlobFiles,
@@ -266,6 +267,7 @@ func grepRun(ctx context.Context, args Args, tc *ToolContext) (ToolReturn, error
 	truncated := total >= maxGrepHits
 	search := &SearchInfo{
 		Pattern:   pattern,
+		Root:      searchRootLabel(tc, root),
 		Files:     searchFiles,
 		FileCount: len(searchFiles),
 		HitCount:  total,
@@ -286,3 +288,24 @@ func grepRun(ctx context.Context, args Args, tc *ToolContext) (ToolReturn, error
 }
 
 func sortStrings(list []string) { sort.Strings(list) }
+
+// searchRootLabel 是搜索根目录在界面上的短名字（取最后一段）。
+//
+// 折叠行放不下 `F:\work\simple-agent/internal/tools` 这样的全路径，
+// 而"最后一段"已经足够说明搜的是哪个目录（完整路径在展开区的命中列表里，
+// 那里每个文件都是相对工作区的完整路径）。
+//
+// 工作区根目录本身（`.`）单独给个名字：显示一个孤零零的「· .」等于没说，
+// 「整个工作区」才回答得了"这次是全项目搜的吗"。
+func searchRootLabel(tc *ToolContext, root string) string {
+	display := strings.TrimRight(filepath.ToSlash(displayPath(tc, root)), "/")
+	if display == "" || display == "." {
+		return "整个工作区"
+	}
+	if index := strings.LastIndex(display, "/"); index >= 0 {
+		if last := display[index+1:]; last != "" {
+			return last
+		}
+	}
+	return display
+}

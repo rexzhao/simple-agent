@@ -11,6 +11,8 @@ var zhTable = map[string]string{
 	// 启动/对话框（cmd 里用户能看到的部分）
 	"dialog.config.title":        "配置错误",
 	"dialog.dataDir.title":       "数据目录不可用",
+	"dialog.connect.title":       "连接被拒绝",
+	"notice.tailcatRejected":     "隧道已经通了，但执行端拒绝了这次连接：%s\n\n执行端启动时带了 --token 的话，展示端必须给同一个口令：\n  simple-agent --connect <地址> --token <口令>\n\n（用 --host 连地址簿里的执行端时，检查那一条配置的 token。）",
 	"dialog.locked.message":      "数据目录已被另一个 simple-agent 实例占用。",
 	"dialog.running.title":       "simple-agent 已经在运行。",
 	"dialog.running.message":     "已切换到正在运行的窗口。如果看不到它，请在任务栏里找一下。",
@@ -90,7 +92,10 @@ var zhTable = map[string]string{
 	"sidebar.delete.title":       "删除会话",
 	"sidebar.delete.message":     "「%s」及其历史将不可恢复。",
 	"sidebar.link.direct": "直连",
-	"sidebar.link.relay":  "经 relay",	"sidebar.user.local":         "本机",
+	"sidebar.link.relay":  "经 relay",
+	"sidebar.link.tailcat": "经 tailcat",
+	"sidebar.link.tailcatDirect": "tailcat 直连",
+	"sidebar.link.tailcatDerp":   "tailcat 中转",	"sidebar.user.local":         "本机",
 	"time.now":                   "刚刚",
 	"time.minutes":               "%d分钟",
 	"time.hours":                 "%d小时",
@@ -224,6 +229,9 @@ var zhTable = map[string]string{
 	"image.resolveHost":      "无法解析主机：%s",
 
 	// 提问面板
+	"approval.pending": "待确认（%d）",
+	"approval.failed":  "处理确认失败：%s",
+	"approval.alreadyResolved": "这条已经由其他端处理了",
 	"ask.answeredElsewhere": "已被其他端回答",
 	"relay.chooseHost":      "relay 上有多个执行端，请用 --route HOSTID 指定要连接哪一个",
 	"relay.pick.title":      "选择执行端",
@@ -307,6 +315,7 @@ var zhTable = map[string]string{
 	"error.badRequest":       "检查 base_url 与模型名是否正确（有些兼容实现的路径不同）。",
 	"error.prefix":           "错误：",
 	"notice.prefix":          "提示：",
+	"notice.tailcatAddress": "tailcat 已启动，把这段地址填到展示端：%s（也写在 %s）",
 	"notice.unknownLanguage": "无法识别的 language：%s，已改为跟随系统。",
 	"notice.visionImages":    "当前模型不支持图片，历史中的 %d 张图片已以「[图片]」代替发送。",
 	"notice.truncated":       "回答因长度上限被截断。",

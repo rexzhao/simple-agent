@@ -55,7 +55,22 @@ type Verifier struct {
 	//
 	// relay 和执行端不要设它：它们监听固定地址，同一地址换了证书
 	// 必须报"指纹变了"。
+	//
+	// （例外见 [Verifier.ByIP]：执行端端口可变，需要用那一项。）
 	ByFingerprint bool
+	// ByIP 表示"按 IP 认这个对端"，**端口不参与判断**。
+	//
+	// 用于执行端（viewer 连它时）：它用 `--listen :0` 随机端口，每次
+	// 重启都换一个。按"角色+地址（含端口）"记的话，执行端每重启一次
+	// 就变成陌生对端 —— 用户每次重启执行端都要在 viewer 上重新点一遍
+	// 指纹确认框（用户报告的真实症状）。
+	//
+	// **与 ByFingerprint 的区别**：按 IP 仍然保留"同 IP 换了证书"的
+	// 告警（StatusChanged）。ByFingerprint 那种"只看指纹"会让换证书
+	// 悄悄退化成"首次连接"，防中间人的提示被削弱。
+	//
+	// relay 不要设它：relay 地址固定，地址变了本来就该重新确认。
+	ByIP bool
 	// Ask 阻塞等待用户对"是否信任这个对端"的决定。
 	//
 	// 返回 (true, nil) 才继续握手（连接成功）；(false, nil) 表示用户拒绝
@@ -111,21 +126,36 @@ func (v *Verifier) VerifyFingerprint(addr, fingerprint string) error {
 
 	// 2. 查信任列表
 	//
-	// **两种查询方式，按对端性质选**：
+	// **三种查询方式，按对端性质选**：
 	//   - ByFingerprint：身份就是指纹（viewer）。它每次连接用新的源端口，
 	//     按地址查永远查不到 —— 执行端会每次都重新问一遍（真实踩到：
 	//     known_hosts 里堆了四条同指纹不同端口的 viewer 记录）。
-	//   - 默认（角色+地址）：地址稳定的对端（relay、执行端）。
+	//   - ByIP：机器稳定但端口会变（执行端）。按 IP 查、忽略端口，
+	//     执行端重启换端口不再弹窗；同 IP 换证书仍然报"变了"。
+	//   - 默认（角色+地址）：地址稳定的对端（relay）。
 	//     同一地址换了证书必须报"变了"。
 	changed, known := false, ""
 	if v.Store != nil {
-		if v.ByFingerprint {
+		switch {
+		case v.ByFingerprint:
 			// 只看指纹：见过就是可信，没见过去问用户
 			switch v.Store.CheckByFingerprint(v.Role, got) {
 			case trust.StatusKnown:
 				return nil
 			}
-		} else {
+		case v.ByIP:
+			// 按 IP（丢端口）：同 IP 同指纹静默通过，同 IP 换指纹报"变了"
+			status, err := v.Store.CheckByIP(v.Role, addr, got)
+			switch status {
+			case trust.StatusKnown:
+				return nil
+			case trust.StatusChanged:
+				changed = true
+				if changedErr, ok := err.(*trust.ChangedError); ok {
+					known = changedErr.Known
+				}
+			}
+		default:
 			status, err := v.Store.Check(v.Role, addr, got)
 			switch status {
 			case trust.StatusKnown:
@@ -164,10 +194,14 @@ func (v *Verifier) VerifyFingerprint(addr, fingerprint string) error {
 	// 用户确认的是"这台机器可信"，与后续业务是否成功无关。
 	if v.Store != nil {
 		var writeErr error
-		if v.ByFingerprint {
+		switch {
+		case v.ByFingerprint:
 			// 只记指纹：viewer 的地址每次都不同，记了也没用
 			writeErr = v.Store.TrustByFingerprint(v.Role, got)
-		} else {
+		case v.ByIP:
+			// 只记 IP：执行端的端口每次重启都变，记了也没用
+			writeErr = v.Store.TrustByIP(v.Role, addr, got)
+		default:
 			writeErr = v.Store.Trust(v.Role, addr, got)
 		}
 		if writeErr != nil {

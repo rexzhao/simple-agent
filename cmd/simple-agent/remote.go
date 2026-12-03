@@ -44,6 +44,15 @@ type remoteOptions struct {
 	tlsFingerprint string
 	// printFingerprint 打印证书指纹后退出（方便把指纹填到客户端）。
 	printFingerprint bool
+
+	// tailcat 打开 tailcat 传输（--tailcat）：执行端在隧道内监听。
+	tailcat bool
+	// tailcatKey 是执行端密钥名（--tc-key，默认 default）：地址由它决定。
+	tailcatKey string
+	// tailcatAllow 是允许接入的展示端 node key（--tc-allow，可重复）。
+	tailcatAllow []string
+	// host 是配置地址簿里的执行端名字（--host），展示端用。
+	host string
 }
 
 // isFlag 判断一个参数是不是另一个开关（而不是上一个开关的取值）。
@@ -130,6 +139,23 @@ func parseRemoteOptions(args *[]string) remoteOptions {
 			}
 		case "--tls-print-fingerprint":
 			opts.printFingerprint = true
+		case "--tailcat":
+			opts.tailcat = true
+		case "--tc-key":
+			if i+1 < len(*args) {
+				opts.tailcatKey = (*args)[i+1]
+				i++
+			}
+		case "--tc-allow":
+			if i+1 < len(*args) {
+				opts.tailcatAllow = append(opts.tailcatAllow, (*args)[i+1])
+				i++
+			}
+		case "--host":
+			if i+1 < len(*args) {
+				opts.host = (*args)[i+1]
+				i++
+			}
 		default:
 			rest = append(rest, (*args)[i])
 		}

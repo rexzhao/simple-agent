@@ -5,6 +5,8 @@ var enTable = map[string]string{
 	// Startup / dialogs (user-visible parts of cmd)
 	"dialog.config.title":        "Configuration error",
 	"dialog.dataDir.title":       "Data directory unavailable",
+	"dialog.connect.title":       "Connection rejected",
+	"notice.tailcatRejected":     "The tunnel is up, but the executor rejected this connection: %s\n\nIf the executor was started with --token, the viewer must present the same one:\n  simple-agent --connect <address> --token <secret>\n\n(With --host, check the token of that entry in your config.)",
 	"dialog.locked.message":      "The data directory is in use by another simple-agent instance.",
 	"dialog.running.title":       "simple-agent is already running.",
 	"dialog.running.message":     "Switched to the running window. If you cannot see it, look for it in the taskbar.",
@@ -84,7 +86,10 @@ var enTable = map[string]string{
 	"sidebar.delete.title":       "Delete session",
 	"sidebar.delete.message":     "“%s” and its history cannot be recovered.",
 	"sidebar.link.direct": "Direct",
-	"sidebar.link.relay":  "via relay",	"sidebar.user.local":         "Local",
+	"sidebar.link.relay":  "via relay",
+	"sidebar.link.tailcat": "via tailcat",
+	"sidebar.link.tailcatDirect": "tailcat direct",
+	"sidebar.link.tailcatDerp":   "tailcat relayed",	"sidebar.user.local":         "Local",
 	"time.now":                   "now",
 	"time.minutes":               "%dmin",
 	"time.hours":                 "%dh",
@@ -215,6 +220,9 @@ var enTable = map[string]string{
 	"image.resolveHost":      "Could not resolve the host: %s",
 
 	// Ask panel
+	"approval.pending": "Pending (%d)",
+	"approval.failed":  "Failed to resolve: %s",
+	"approval.alreadyResolved": "Already handled elsewhere",
 	"ask.answeredElsewhere": "Answered from another client",
 	"relay.chooseHost":      "Several executors are online; pass --route HOSTID to pick one",
 	"relay.pick.title":      "Choose an executor",
@@ -298,6 +306,7 @@ var enTable = map[string]string{
 	"error.badRequest":       "Check base_url and the model name (some gateways use different paths).",
 	"error.prefix":           "Error: ",
 	"notice.prefix":          "Note: ",
+	"notice.tailcatAddress": "tailcat is up; paste this address into the viewer: %s (also saved to %s)",
 	"notice.unknownLanguage": "Unrecognized language: %s; following the system instead.",
 	"notice.visionImages":    "This model does not support images: %d historical image(s) were sent as “[image]”.",
 	"notice.truncated":       "The answer was cut off by the length limit.",

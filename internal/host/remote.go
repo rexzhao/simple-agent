@@ -19,10 +19,15 @@ import (
 
 // 协议消息名（见 docs/remote-design.md §12）。
 const (
-	msgHello     = "hello"
-	msgWelcome   = "welcome"
-	msgCatalog   = "catalog"
-	msgModels    = "catalog.models"
+	msgHello   = "hello"
+	msgWelcome = "welcome"
+	msgCatalog = "catalog"
+	msgModels  = "catalog.models"
+	// msgApprovals 是「等待用户确认」列表（全量）。
+	//
+	// 与 ViewState 分开的原因：ViewState 按会话存，而审批是执行端级别的 ——
+	// viewer 还没有任何会话时也可能要确认它自己的指纹。
+	msgApprovals = "approvals"
 	msgAttach    = "attach"
 	msgLogBegin  = "log.begin"
 	msgLogEvents = "log.events"
@@ -78,24 +83,29 @@ type Observer interface {
 	SessionsChanged()
 	CmdResult(result CmdResult)
 	StateChanged(sessionID string)
+	// ApprovalsChanged 表示执行端的待确认列表变了（增/删/有人给了结论）。
+	//
+	// 单独一个方法而不是复用 StateChanged：审批与**会话无关** ——
+	// viewer 还没有任何会话时也可能要确认它自己的指纹。
+	ApprovalsChanged()
 }
 
 // ---- 状态快照 ----
 
 // ViewState 是一个会话的**瞬时**状态（快照与增量都用它）。
 type ViewState struct {
-	Epoch      string    `json:"epoch"`
-	Generation uint64    `json:"generation"`
-	Seq        uint64    `json:"seq"`
-	Busy       string    `json:"busy"`
+	Epoch      string `json:"epoch"`
+	Generation uint64 `json:"generation"`
+	Seq        uint64 `json:"seq"`
+	Busy       string `json:"busy"`
 	// RetryPending 表示"这一轮失败了，正在等自动重试"。
 	//
 	// 展示端据此把失败行显示成「正在重试…」而不是红色失败 ——
 	// 否则自动重试的退避期间用户会看到失败闪一下，以为程序坏了。
 	RetryPending bool      `json:"retry_pending,omitzero"`
 	Queued       []string  `json:"queued"`
-	Asks       []AskView `json:"asks"`
-	Usage      UsageView `json:"usage"`
+	Asks         []AskView `json:"asks"`
+	Usage        UsageView `json:"usage"`
 	// TotalUsage 是会话累计用量（命中率用累计口径，见 driver.TotalUsage）。
 	//
 	// 旧执行端不下发这个字段 → 零值 → 展示端按 0/0 处理（不显示命中率），
@@ -147,6 +157,30 @@ type toolsQuestionView struct {
 	Options     []string `json:"options,omitempty"`
 }
 
+// ApprovalView 是一条「等待用户确认」事项的下发形式。
+//
+// # 为什么不放进 ViewState
+//
+// ViewState 是**按会话**存的（`Local.Snapshot(sessionID)`，拿不到 session
+// 就返回零值）。而审批是执行端级别的事：viewer 刚连上、还没有任何会话时
+// 也可能需要对端指纹确认。挂到某个会话上会导致"切了会话就看不到确认"。
+//
+// 所以它走独立的拉取方法（`Host.Approvals()`）+ 独立的变更通知
+// （`Change{Kind: "approvals"}`），与会话无关。
+//
+// # Questions 复用了提问面板的结构
+//
+// 展示端不必为每种审批写一套渲染：ask 的提问面板已经能画"标题 + 选项"。
+// 所以**新增一种审批类型时，旧版本展示端也能正确显示**（它只看
+// Header/Detail/Questions，不解析 Type）。
+type ApprovalView struct {
+	ID        string              `json:"id"`
+	Type      string              `json:"type"`
+	Header    string              `json:"header"`
+	Detail    string              `json:"detail,omitempty"`
+	Questions []toolsQuestionView `json:"questions"`
+}
+
 // UsageView 是 token 用量。
 type UsageView struct {
 	Input  int `json:"input"`
@@ -172,12 +206,12 @@ func (l *Local) Snapshot(sessionID string) (ViewState, bool) {
 	usage := session.Usage()
 	total := session.TotalUsage()
 	view := ViewState{
-		Epoch:      l.epoch,
-		Generation: session.generation,
-		Seq:        l.currentStreamSeq(sessionID),
-		Busy:       string(session.Busy()),
+		Epoch:        l.epoch,
+		Generation:   session.generation,
+		Seq:          l.currentStreamSeq(sessionID),
+		Busy:         string(session.Busy()),
 		RetryPending: session.retryPending,
-		Queued:     session.Queued(),
+		Queued:       session.Queued(),
 		Usage: UsageView{
 			Input:      usage.InputTokens,
 			Output:     usage.OutputTokens,
@@ -586,6 +620,9 @@ func (s *execServer) handle(packet wire.Packet) {
 		// 模型/档位列表只存在于执行端（API Key 与模型配置都在那边），
 		// 展示端不能按自己的配置显示，否则切模型的菜单会是错的。
 		_ = s.send(msgModels, s.local.Models())
+		// 待确认事项也一并给：展示端刚连上时可能就有一条在等
+		// （比如它自己的指纹还没被确认过）。
+		s.sendApprovals()
 	case msgAttach:
 		var request struct {
 			SessionID  string `json:"session_id"`
@@ -670,6 +707,13 @@ func (s *execServer) StateChanged(sessionID string) {
 	}
 }
 
+// ApprovalsChanged 把最新的待确认列表推给这个展示端。
+//
+// 全量推：列表通常只有 0~3 条，全量最简单（增量要处理"我漏了一条删除"）。
+func (s *execServer) ApprovalsChanged() {
+	s.sendApprovals()
+}
+
 func (s *execServer) Notice(sessionID string, notice Notice) {
 	_ = s.send(msgNotice, map[string]any{"session_id": sessionID, "notice": notice})
 }
@@ -686,6 +730,14 @@ func (s *execServer) send(kind string, payload any) error {
 		return err
 	}
 	return s.enqueue(wire.Packet{Kind: kind, Body: body})
+}
+
+// sendApprovals 把当前的待确认列表（全量）推给这个展示端。
+//
+// **全量而不是增量**：列表通常只有 0~3 条，全量最简单也最不容易出错
+// （增量要处理"我错过了一条删除"）。界面的差异渲染交给客户端。
+func (s *execServer) sendApprovals() {
+	_ = s.send(msgApprovals, s.local.Approvals())
 }
 
 // enqueueLarge 把一条逻辑大消息作为一个队列项入队（写 goroutine 再切块）。
@@ -779,6 +831,10 @@ type Remote struct {
 	// models 是执行端公布的模型/档位列表（catalog.models 消息）。
 	// 展示端不自己算：API Key 与模型配置只在执行端。
 	models []ProviderChoice
+	// approvals 是执行端当前待用户确认的事项（approvals 消息，全量）。
+	//
+	// 与会话无关：审批是执行端级别的，viewer 还没有会话时也可能有。
+	approvals []ApprovalView
 	// synced 记录"这个会话至少完成过一次同步"（游标为 0 时也能续传）。
 	synced map[string]bool
 	// fullSync 标记"这个会话正在做全量同步"：其间的事件不推进游标，
@@ -871,6 +927,13 @@ func (r *Remote) handle(packet wire.Packet) {
 			return
 		}
 		r.applyModels(models)
+	case msgApprovals:
+		var approvals []ApprovalView
+		if err := wire.Decode(packet.Body, &approvals); err != nil {
+			r.noteError("approvals: " + err.Error())
+			return
+		}
+		r.applyApprovals(approvals)
 	case msgWelcome:
 		var payload wire.Welcome
 		if err := wire.Decode(packet.Body, &payload); err != nil {
@@ -1005,11 +1068,32 @@ func (r *Remote) applyModels(models []ProviderChoice) {
 	r.subs.emit(Change{Kind: "models"})
 }
 
+// applyApprovals 更新待确认列表的镜像并通知界面。
+//
+// 通知的 kind 是 "approvals"：界面据此重新调 Approvals() 渲染列表。
+// 同意/拒绝之后其他端靠这条通知让列表项消失。
+func (r *Remote) applyApprovals(approvals []ApprovalView) {
+	r.mu.Lock()
+	r.approvals = approvals
+	r.mu.Unlock()
+	r.subs.emit(Change{Kind: "approvals"})
+}
+
 // Providers 返回执行端公布的模型/档位列表（还没同步到时为空）。
 func (r *Remote) Providers() []ProviderChoice {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return append([]ProviderChoice(nil), r.models...)
+}
+
+// Approvals 返回执行端当前的待确认事项（本地镜像）。
+//
+// 读镜像而不是现场问执行端：界面每帧都可能渲染列表，走一次网络往返
+// 会卡住界面。数据由执行端在变更时主动推全量（msgApprovals）。
+func (r *Remote) Approvals() []ApprovalView {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]ApprovalView(nil), r.approvals...)
 }
 
 // LoadOlder 同步取一页更早的归档（**会阻塞**：要等执行端回包）。

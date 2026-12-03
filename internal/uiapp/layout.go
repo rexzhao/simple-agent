@@ -243,6 +243,12 @@ func (a *App) sidebarBody(c *ui.Context) {
 		// 项目 → 会话 的两级树；会话多了它在 List 里滚
 		a.sidebarRows(c)
 
+		// **待用户确认的事项**（审批）：有才显示。
+		//
+		// 放在会话树之后、用户区之前：不打断会话浏览，又足够显眼
+		// （不像自动弹窗那样抢焦点，也不会被永久忽略）。
+		a.approvalList(c)
+
 		// 底部用户区
 		ui.Box(c).Height(1).FillWidth().Background(dsh.BorderL1)
 		ui.Row(c).Gap(8).Padding(4, 2).Children(func() {
@@ -830,13 +836,28 @@ func (a *App) linkLabel() string {
 		return a.tr("sidebar.link.direct")
 	case "relay":
 		return a.tr("sidebar.link.relay")
+	case "tailcat":
+		// 图标复用"云"那个（见 layout.go 的 linkIsDirect）：不新增图标，
+		// 文案已经把区别说清楚了。
+		return a.tr("sidebar.link.tailcat")
+	case "tailcat-direct":
+		return a.tr("sidebar.link.tailcatDirect")
+	case "tailcat-derp":
+		return a.tr("sidebar.link.tailcatDerp")
 	}
 	return ""
 }
 
 // linkIsDirect 报告当前是否局域网直连（决定用哪个图标）。
 func (a *App) linkIsDirect() bool {
-	return a.opts.LinkMode != nil && a.opts.LinkMode() == "direct"
+	if a.opts.LinkMode == nil {
+		return false
+	}
+	switch a.opts.LinkMode() {
+	case "direct", "tailcat-direct":
+		return true
+	}
+	return false
 }
 
 // userName 返回底部用户区显示的名字。

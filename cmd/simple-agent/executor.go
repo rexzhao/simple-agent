@@ -53,6 +53,12 @@ func executorConfig(cfg *config.Config, runtime *appRuntime, selection providers
 		Token:     token,
 		Name:      name,
 
+		// ---- 审批（等待用户确认的事项，与会话无关）----
+		//
+		// 同一个队列实例也给了执行端网络层（见 gate.go 的 executorApprovals）：
+		// 那边往里塞 viewer 指纹确认，这边负责广播与接收命令。
+		Approvals: executorApprovals,
+
 		// ---- 模型相关（切换模型时要能重新算）----
 		ContextWindow: windowFor(runtime.registry, selection),
 		EffortFor:     func(sel providers.Selection) string { return effortFor(runtime.registry, sel) },

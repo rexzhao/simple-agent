@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.simpleagent.viewer.data.ApprovalView
 import com.simpleagent.viewer.data.ArchivedMessage
 import com.simpleagent.viewer.data.AskView
 import com.simpleagent.viewer.data.CoreClient
@@ -13,6 +14,7 @@ import com.simpleagent.viewer.data.CoreEvent
 import com.simpleagent.viewer.data.ExecutorChoice
 import com.simpleagent.viewer.data.ItemView
 import com.simpleagent.viewer.data.LocalCache
+import com.simpleagent.viewer.data.NetPathInfo
 import com.simpleagent.viewer.data.ProcessView
 import com.simpleagent.viewer.data.ProviderChoice
 import com.simpleagent.viewer.data.SessionSummary
@@ -60,6 +62,21 @@ data class ViewerState(
      */
     val pendingPeer: PendingPeer? = null,
     /**
+     * 执行端当前等待用户确认的事项（审批列表）。
+     *
+     * 与会话无关：手机刚连上、还没有会话时也可能有（比如确认自己的指纹）。
+     *
+     * 显示成 todolist 式的列表，**点击某一项才弹确认框** ——
+     * 自动弹窗会在用户看内容时抢焦点，一次来两条还要弹两次。
+     */
+    val approvals: List<ApprovalView> = emptyList(),
+    /**
+     * 用户在列表里点开的那条审批（空 = 没打开）。
+     *
+     * 用 id 而不是索引：列表会随连接增删变化，索引会指错人。
+     */
+    val approvalOpenId: String = "",
+    /**
      * 正在同步（连接刚建立、正在拉会话列表与时间线）。
      *
      * 同步期间界面显示的是**缓存**或上一轮的内容，此时禁止发消息：
@@ -85,6 +102,13 @@ data class ViewerState(
     val executors: List<ExecutorChoice> = emptyList(),
     /** 当前连着的执行端 id（直连时可能为空）。 */
     val currentHostId: String = "",
+    /**
+     * 当前连接走的路线（打洞成功 / 经中转）。null = 还没问过或问失败。
+     *
+     * tailcat 会在有流量之后才把 DERP 升级成直连，所以刚连上时是"中转"很正常，
+     * 过几秒再问一次就会变成"直连"。
+     */
+    val netPath: NetPathInfo? = null,
     val sessions: List<SessionSummary> = emptyList(),
     val activeSessionId: String = "",
     val timeline: TimelineView = TimelineView(),
@@ -337,6 +361,8 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
                 // 只在成功时记，连接失败不算（否则启动时会自动连一个连不上的地址）。
                 prefs.edit().putBoolean("autoConnect", true).apply()
                 refreshAll()
+                refreshNetPath(delayMs = 1_500)
+                refreshNetPath(delayMs = 7_000)
             }
             is CoreEvent.Changed -> when (event.kind) {
                 "sessions" -> refreshSessions()
@@ -348,6 +374,11 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
                 // 不依赖 Kotlin 定时任务有没有活着（踩过：轮询没跑，
                 // 界面永远转圈而弹窗从不出现）。
                 "peerConfirm" -> pullPendingPeer()
+                // **待确认事项变了**：执行端推的全量，重新拉一次即可。
+                //
+                // 这条同时承担"别人先回答了"的通知：其他端做出决定后，
+                // 这边列表项会自动消失（不需要用户再做什么）。
+                "approvals" -> refreshApprovals()
                 "cmdResult" -> {
                     // 命令结果：统一刷新（草稿还原之类由界面按提示处理）
                     refreshTimeline()
@@ -356,6 +387,10 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
                 // 流式输出时这几个事件来得极密（每个 token 一次）。
                 // 每次都重建整条时间线 + 传整份 JSON 会直接卡死，所以节流。
                 "conversation", "runtime", "notice" -> scheduleTimelineRefresh()
+            }
+            is CoreEvent.NetPath -> {
+                val path = runCatching { kotlinx.serialization.json.Json.decodeFromString<NetPathInfo>(event.json) }.getOrNull()
+                state.update { it.copy(netPath = path) }
             }
             is CoreEvent.ProtocolError -> state.update { it.copy(toast = event.message) }
         }
@@ -368,6 +403,24 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
         refreshProviders()
         refreshExecutors()
         refreshTimeline()
+    }
+
+    /**
+     * 问一次当前连接路线（界面抽屉打开、或刚连上时调）。
+     *
+     * delayMs 用来"过几秒再问一次"：tailcat 走到直连需要先有流量，
+     * 刚连上那一刻几乎总是在中转。
+     */
+    fun refreshNetPath(delayMs: Long = 0) {
+        if (!state.value.connected && delayMs == 0L) return
+        if (delayMs <= 0) {
+            core.requestNetPath()
+            return
+        }
+        viewModelScope.launch {
+            delay(delayMs)
+            if (state.value.connected) core.requestNetPath()
+        }
     }
 
     /**
@@ -582,6 +635,10 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
         try {
             refreshSessions()
             refreshTimeline()
+            // 待确认事项也要拉：**首次连接时可能已经有一条在等**
+            // （比如这台手机自己的指纹还没被授权端确认过）。
+            // 不拉的话用户要等下一次变更通知才看得到，那时连接其实已经卡住了。
+            refreshApprovals()
         } finally {
             // 无论成功失败都要解除：卡在 syncing=true 会让用户永远发不出消息。
             state.update { it.copy(syncing = false) }
@@ -954,6 +1011,56 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
         val pending = state.value.pendingPeer ?: return
         state.update { it.copy(pendingPeer = null) }
         core.resolvePeer(pending.addr, false)
+    }
+
+    /**
+     * 重新拉取待确认列表。
+     *
+     * 读的是执行端下发的镜像（Go 侧缓存的），很快，不需要放后台线程。
+     */
+    fun refreshApprovals() {
+        val items = core.approvals()
+        state.update { current ->
+            // 已经处理掉的那条不该继续开着（比如别的端先回答了）
+            val openId = if (items.any { it.id == current.approvalOpenId }) {
+                current.approvalOpenId
+            } else {
+                ""
+            }
+            current.copy(approvals = items, approvalOpenId = openId)
+        }
+    }
+
+    /** 用户点开了列表里的某一条（弹确认框）。 */
+    fun openApproval(id: String) {
+        state.update { it.copy(approvalOpenId = id) }
+    }
+
+    /** 用户关掉了确认框（不做决定，列表项仍然在）。 */
+    fun closeApproval() {
+        state.update { it.copy(approvalOpenId = "") }
+    }
+
+    /**
+     * 用户选了某个选项：送出决定。
+     *
+     * **点一下就生效**（不需要再点提交）—— 审批的语义是"批准/拒绝"，
+     * 不是"编辑一份答案"。其他端会看到列表项消失（第一个生效）。
+     */
+    fun resolveApproval(id: String, optionIndex: Int) {
+        state.update { it.copy(approvalOpenId = "") }
+        viewModelScope.launch {
+            // Go 侧的 int 经 gomobile 映射成 Long，这里显式转过去
+            val error = withContext(Dispatchers.IO) {
+                core.resolveApproval(id, optionIndex.toLong())
+            }
+            if (error.isNotEmpty()) {
+                state.update { it.copy(connectError = error) }
+            }
+            // 无论成功与否都重新拉一次：成功时那条已经消失，
+            // 失败（被别人抢先）时也能看到真实状态。
+            refreshApprovals()
+        }
     }
 
     fun disconnect() {

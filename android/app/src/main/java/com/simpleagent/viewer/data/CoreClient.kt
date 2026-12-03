@@ -81,6 +81,18 @@ class CoreClient private constructor(
     /** 当前是否连着（断线重连期间为 false）。 */
     fun connected(): Boolean = client.connected()
 
+    /**
+     * 问一次"现在走的是直连还是中转"（结果经 [CoreEvent.NetPath] 回来）。
+     *
+     * 走后台线程：tailcat 那边要发一个 disco 探测包，最多几秒。
+     */
+    fun requestNetPath() {
+        io.execute {
+            val raw = client.netPathJSON()
+            main.post { if (!closed.get()) onEvent(CoreEvent.NetPath(raw)) }
+        }
+    }
+
     /** relay 上在线的执行端（直连时为空）。 */
     fun executors(): List<ExecutorChoice> = decode(client.executorsJSON(), emptyList())
 
@@ -151,6 +163,30 @@ class CoreClient private constructor(
     }
 
     fun providers(): List<ProviderChoice> = decode(client.providersJSON(), emptyList())
+
+    /**
+     * 执行端当前等待用户确认的事项。
+     *
+     * **与会话无关**：手机刚连上、还没有任何会话时也可能有
+     * （比如要确认手机自己的指纹）。所以它不走 timeline/session 那套，
+     * 而是单独拉一份。
+     *
+     * 变化通知走 [CoreEvent.Changed] 的 kind == "approvals"：
+     * 收到后重新调一次本方法即可。
+     */
+    fun approvals(): List<ApprovalView> = decode(client.approvalsJSON(), emptyList())
+
+    /**
+     * 回答一条审批：[optionIndex] 是选中项的下标。
+     *
+     * 参数是 Long 而不是 Int：Go 侧的 `int` 经 gomobile 映射成 Kotlin 的
+     * `Long`（不是 `Int`）—— 写 Int 会在编译期报类型不匹配。
+     *
+     * 返回空串表示已提交。**不需要重连**：执行端会广播变化，
+     * 各端的列表项随之消失（第一个回答的生效）。
+     */
+    fun resolveApproval(id: String, optionIndex: Long): String =
+        client.resolveApproval(id, optionIndex)
 
     // ---- 写（命令：立即返回错误文本，空字符串表示已提交）----
 
@@ -260,4 +296,12 @@ sealed interface CoreEvent {
 
     /** 协议/解码错误（界面可以弹一条提示）。 */
     data class ProtocolError(val message: String) : CoreEvent
+
+    /**
+     * 连接路线的探测结果（原始 JSON，由调用方解析）。
+     *
+     * 单独一个事件而不是同步返回值：tailcat 的探测要发一个包、最多等几秒，
+     * 绝不能在主线程上等。
+     */
+    data class NetPath(val json: String) : CoreEvent
 }

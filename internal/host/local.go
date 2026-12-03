@@ -80,6 +80,25 @@ func NewLocal(cfg Config) *Local {
 	if cfg.Blobs != nil {
 		l.blobs = LocalBlobs{Store: cfg.Blobs}
 	}
+	// **审批队列的变化要广播给所有端**（执行端本地窗口 + 每个已连接的展示端）。
+	//
+	// 这一步是"像会话状态一样"的关键：任何一端同意/拒绝之后，
+	// 其余端的列表项立刻消失。挂在这里而不是由调用方记得发 ——
+	// 那种"每个人都要记得通知"的设计迟早会漏掉一处。
+	//
+	// 两条通道都要走：
+	//   - subs：进程内的界面（执行端本地窗口）订阅它
+	//   - observers：每个已连接的展示端（execServer）各自是一个 observer
+	//
+	// 队列的 onChange 在锁外调用，这里再加锁（两处内部都有锁）不会死锁。
+	if cfg.Approvals != nil {
+		cfg.Approvals.SetOnChange(func() {
+			l.subs.emit(Change{Kind: "approvals"})
+			for _, obs := range l.observersSnapshot() {
+				obs.ApprovalsChanged()
+			}
+		})
+	}
 	l.restoreSessions()
 	return l
 }
@@ -334,9 +353,20 @@ func (l *Local) Submit(cmd Command) (string, error) {
 func (l *Local) run(cmd Command) {
 	session := l.Session(cmd.SessionID)
 	var result CmdResult
-	if cmd.SessionID != "" && session == nil {
+	switch {
+	case cmd.SessionID != "" && session == nil:
 		result = CmdResult{Error: "会话不存在"}
-	} else {
+	case cmd.Kind == "resolveApproval":
+		// **审批命令不经过会话**：它是执行端级别的事，
+		// dispatch 里那些"归档会话不能运行"之类的前置条件都不适用。
+		// 而且 viewer 还没有任何会话时也可能要确认自己的指纹。
+		var payload ResolveApprovalPayload
+		if err := json.Unmarshal(cmd.Payload, &payload); err != nil {
+			result = CmdResult{Error: err.Error()}
+		} else {
+			result = l.resolveApproval(payload)
+		}
+	default:
 		result = l.dispatch(session, cmd)
 	}
 	result.CmdID = cmd.CmdID

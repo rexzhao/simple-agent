@@ -115,3 +115,22 @@ providers:
 #   key_file: /var/lib/simple-agent/tls/key.pem
 #   # 客户端（只填要连的那台 relay 的指纹；十六进制，可带冒号）
 #   # fingerprint: 1207b163d52f2ed9dc4ff94334f683787c7a7fc7076dfbc3178eced586b86161
+
+# ---- 已知执行端（tailcat 地址簿）----
+#
+# 执行端用 `--tailcat` 启动时会打印一串 tc… 地址（同时写进
+# <data_dir>/tailcat/address.txt），把它记到这里，展示端就能按名字连：
+#   simple-agent --host 书房
+#
+# 这样就不再需要公网 relay（也就不需要 --relay/--route）。地址由执行端的
+# 密钥决定，重启不变；删掉 <data_dir>/tailcat/default.private.json 就换新地址。
+# 详见 docs/tailcat.md。
+#
+# 注意：地址里含预共享密钥，谁拿到谁就能连 —— 别提交进仓库。
+# token 是执行端的 --token，两道锁互不替代，建议一定填。
+#
+# hosts:
+#   - name: 书房
+#     tailcat: tcabcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ
+#     port: 7801
+#     token: 和执行端一样的口令

@@ -126,6 +126,68 @@ func TestToolArgSummaryFromPartialJSON(t *testing.T) {
 	}
 }
 
+// 检索类工具要能单独取出"搜索范围"（path · include）。
+//
+// 只显示 pattern 时，用户看不出这次是全工作区还是某个子目录。
+// 范围与内容分开，是因为别的工具没有这一维 —— 混进 ToolArgSummary
+// 只会给 read/bash 多出噪音。
+func TestSearchScopeText(t *testing.T) {
+	cases := []struct {
+		name string
+		data map[string]any
+		want string
+	}{
+		{
+			name: "path + include 都要",
+			data: map[string]any{"args": map[string]any{
+				"pattern": "func main", "path": "internal/tools", "include": "*.go",
+			}},
+			want: "internal/tools · *.go",
+		},
+		{
+			name: "只有 path",
+			data: map[string]any{"args": map[string]any{
+				"pattern": "func main", "path": "internal/tools",
+			}},
+			want: "internal/tools",
+		},
+		{
+			name: "只有 include",
+			data: map[string]any{"args": map[string]any{
+				"pattern": "needle", "include": "*.md",
+			}},
+			want: "*.md",
+		},
+		{
+			name: "都没传（默认工作区）",
+			data: map[string]any{"args": map[string]any{"pattern": "needle"}},
+			want: "",
+		},
+		{
+			name: "流式：半截 JSON 也要抠出来",
+			data: map[string]any{"raw_args": `{"pattern":"needle","path":"docs/g`},
+			want: "docs/g",
+		},
+	}
+	for _, c := range cases {
+		if got := timeline.SearchScopeText(c.data); got != c.want {
+			t.Fatalf("%s：期望 %q，实际 %q", c.name, c.want, got)
+		}
+	}
+	// include 不在通用摘要的键里：它只用于检索类工具的范围，
+	// 不该被当成"要执行什么"的内容显示（`*.go` 单独出现没人看得懂）
+	onlyInclude := map[string]any{"args": map[string]any{"include": "*.go"}}
+	if got := timeline.ToolArgSummary(onlyInclude); got != "" {
+		t.Fatalf("include 不该出现在通用摘要里：%q", got)
+	}
+	if !timeline.IsSearchTool("grep") || !timeline.IsSearchTool("glob") {
+		t.Fatal("grep / glob 应被认成检索类工具")
+	}
+	if timeline.IsSearchTool("read") {
+		t.Fatal("read 不是检索类工具")
+	}
+}
+
 // 回合耗时与 token 汇总。
 func TestDurationAndTokens(t *testing.T) {
 	conv := buildConversation(t)

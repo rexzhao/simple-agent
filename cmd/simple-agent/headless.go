@@ -17,6 +17,7 @@ import (
 	"simple-agent/internal/providers"
 	"simple-agent/internal/relay"
 	"simple-agent/internal/store"
+	"simple-agent/internal/tcnet"
 	"simple-agent/internal/tlsx"
 	"simple-agent/internal/wire"
 )
@@ -26,8 +27,11 @@ import (
 // 生命周期：启动 → 监听（可选注册到 relay）→ 等待 SIGINT/SIGTERM →
 // 停掉在跑的回合 → Sync → 关闭监听 → 退出。启动失败返回非 0。
 func runHeadless(cfg *config.Config, runtime *appRuntime, selection providers.Selection,
-	listenAddr, relayAddr, name, relayToken string, netLog bool, catalog *store.Catalog, blobs *store.Blobs) int {
+	listenAddr, relayAddr, name, relayToken string, netLog bool, catalog *store.Catalog, blobs *store.Blobs, opts remoteOptions) int {
 	host.EnableNetLog(netLog)
+	// tailcat 自身的调试输出与网络收发日志同一个开关（否则一次连接几十行，
+	// 把真正有用的几行冲掉）。
+	tcnet.SetVerbose(netLog)
 	// headless 在 main 的界面语言解析之前就退出了：这里自己设置一次，
 	// 否则新建会话的默认标题会显示成 locale key（session.defaultTitle）。
 	if lang, recognized := locale.Parse(cfg.Language); recognized {
@@ -50,15 +54,32 @@ func runHeadless(cfg *config.Config, runtime *appRuntime, selection providers.Se
 	// 每回合结束打一行摘要（session / 耗时 / 是否成功）
 	local.Subscribe(turnLogger())
 
-	var stopListener func()
+	// 两条入口可以同时开：--listen（局域网直连）与 --tailcat（跨网）。
+	// 各自的 stop 都记住，退出时一起关。
+	var stops []func()
+	defer func() {
+		for i := len(stops) - 1; i >= 0; i-- {
+			stops[i]()
+		}
+	}()
 	if listenAddr != "" {
 		stop, _, err := listenHeadless(listenAddr, local, post)
 		if err != nil {
 			log.Printf("headless：监听失败：%v", err)
 			return 1
 		}
-		stopListener = stop
-		defer stopListener()
+		stops = append(stops, stop)
+	}
+	if opts.tailcat {
+		// headless + tailcat：不要窗口、不要公网 relay，地址写在
+		// <data_dir>/tailcat/address.txt（启动日志也会打一行）。
+		stop, endpoint, err := startTailcatListener(cfg, local, post, opts)
+		if err != nil {
+			log.Printf("headless：tailcat 启动失败：%v", err)
+			return 1
+		}
+		stops = append(stops, stop)
+		log.Printf("headless：tailcat 地址 %s", endpoint)
 	}
 
 	stopRelay := make(chan struct{})
@@ -76,7 +97,7 @@ func runHeadless(cfg *config.Config, runtime *appRuntime, selection providers.Se
 			log.Printf("headless：已启用 relay token 认证")
 		}
 	}
-	if listenAddr == "" && relayAddr == "" {
+	if listenAddr == "" && relayAddr == "" && !opts.tailcat {
 		log.Printf("headless：既没有 --listen 也没有 --relay，只做本地运行（没有远程入口）")
 	}
 
@@ -92,9 +113,12 @@ func runHeadless(cfg *config.Config, runtime *appRuntime, selection providers.Se
 		}
 	}
 	close(stopRelay)
-	if stopListener != nil {
-		stopListener()
+	// 关监听要在关会话日志**之前**（顺序与以前一致）：先断掉入口，
+	// 再让 host 收尾，避免收尾期间还有新连接进来。
+	for i := len(stops) - 1; i >= 0; i-- {
+		stops[i]()
 	}
+	stops = nil
 	if err := local.Close(); err != nil {
 		log.Printf("headless：关闭会话日志失败：%v", err)
 		return 1

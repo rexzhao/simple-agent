@@ -498,8 +498,10 @@ private fun toolSummaryLine(step: ProcessStep): String {
     step.search?.let {
         if (it.fileCount == 0 && it.hitCount == 0) return ""
         // glob 每个文件一条命中：说"处命中"没意义
-        return if (it.hitCount == it.fileCount) "${it.fileCount} 个文件"
+        val counts = if (it.hitCount == it.fileCount) "${it.fileCount} 个文件"
         else "${it.fileCount} 个文件 · ${it.hitCount} 处命中"
+        // 跟在计数后面带上搜索范围：只报数字看不出这次是全工作区还是子目录
+        return if (it.root.isNotEmpty()) "$counts · ${it.root}" else counts
     }
     step.web?.let {
         if (it.kind == "search") return "${it.results.size} 条结果"

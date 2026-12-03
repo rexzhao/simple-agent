@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"sync"
 
+	"simple-agent/internal/approval"
 	"simple-agent/internal/conversation"
 	"simple-agent/internal/message"
 	"simple-agent/internal/providers"
@@ -82,6 +83,15 @@ type Config struct {
 	Tr func(key string, args ...any) string
 	// Title 是新会话的默认标题（空则用 Tr("session.defaultTitle")）。
 	Title string
+
+	// Approvals 是「等待用户确认」队列（可空）。
+	//
+	// 由 main 创建后注入：执行端网络层（`admitViewer`）往里塞事项，
+	// 本层负责把它变成下发结构（Approvals()）并广播变更。
+	//
+	// **注入而不是本地 new**：网络层也要用同一个实例 —— 它早于 Local
+	// 创建（要装 TLS 拨号钩子），所以在 main 里先建好再分发。
+	Approvals *approval.Queue
 
 	// RingLimit 是断线续传 ring 的条数上限（0 = 默认 2000；测试可注入很小的值）。
 	RingLimit int
@@ -183,6 +193,16 @@ type Host interface {
 	// 展示端**必须**用这份列表：API Key 与模型配置只在执行端，按本机配置显示
 	// 会让切模型的菜单指向执行端根本不存在的模型。
 	Providers() []ProviderChoice
+
+	// Approvals 返回执行端当前所有「等待用户确认」的事项。
+	//
+	// 与视图状态不同，这份数据**与会话无关**：审批是执行端级别的事
+	// （对端指纹可信吗、现在能重启吗），viewer 刚连上还没有会话时也可能有。
+	// 所以它不挂在 ViewState 上，而是独立的拉取方法。
+	//
+	// 变化通知走 `Change{Kind: "approvals"}` —— 收到后重新调一次本方法
+	// 拉全量即可（与 refreshSessions / refreshTimeline 同一套模式）。
+	Approvals() []ApprovalView
 
 	// 会话（写）：异步提交，结果经 Subscribe 回来。
 	Submit(cmd Command) (string, error)

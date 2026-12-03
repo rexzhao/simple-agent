@@ -36,3 +36,20 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+## tailcat / Tailscale 数据面
+
+`--tailcat`（`internal/tcnet`）使用
+[tailcat](https://github.com/tailscale/tailcat) v0.8.0 及其依赖：
+
+| 组件 | 许可证 | 用途 |
+|---|---|---|
+| `github.com/tailscale/tailcat` | BSD-3-Clause | 无控制面的 WireGuard 隧道（DERP 引导、NAT 打洞） |
+| `tailscale.com` | BSD-3-Clause | magicsock / netmon / tailcfg 等数据面组件 |
+| `gvisor.dev/gvisor` | Apache-2.0 | 用户态 TCP/IP 栈（netstack） |
+| `github.com/tailscale/wireguard-go` | MIT | 用户态 WireGuard 实现 |
+
+这些依赖不改变本项目自身的许可证；完整版本与校验和见 `go.mod` / `go.sum`。
+tailcat 的公开 DERP 中继按"尽力而为"提供，无 SLA，也不属于本项目。

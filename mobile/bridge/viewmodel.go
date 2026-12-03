@@ -239,7 +239,10 @@ type SearchFileView struct {
 
 // SearchView 是检索结果（grep/glob）。
 type SearchView struct {
-	Pattern   string           `json:"pattern,omitempty"`
+	Pattern string `json:"pattern,omitempty"`
+	// Root 是实际搜索的根目录（调用方没传 path 时就是会话工作目录）。
+	// 桌面端用它补出折叠行的"在哪儿搜"，Android 端同理。
+	Root      string           `json:"root,omitempty"`
 	Files     []SearchFileView `json:"files,omitempty"`
 	FileCount int              `json:"file_count,omitempty"`
 	HitCount  int              `json:"hit_count,omitempty"`

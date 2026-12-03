@@ -16,8 +16,16 @@ Go 内核（gomobile AAR）
       │  host.Remote + driver.Mirror + timeline / render / markdown
       │  wire.TCPConn（裸 TCP，不是 HTTP）
       ▼
-relay（可选，固定 token 认证） ──▶ 执行端 simple-agent
+三种下层连接（同一套 wire 协议）：
+  · tailcat 隧道（tc… 地址，跨网，不要公网服务器）
+  · 局域网直连（同一 WiFi，最快）
+  · relay（可选，固定 token 认证）  ──▶ 执行端 simple-agent
 ```
+
+**连接框填什么**：执行端 `--headless --tailcat --token 口令` 启动后打印的 `tc…` 地址
+（也可以填 relay/执行端的 `host:port`）。填 `tc…` 时走 WireGuard 隧道，没有指纹
+确认弹窗（隧道本身就是双向认证）；填 `host:port` 时仍是 TLS + 指纹确认（TOFU）。
+详见 [docs/tailcat.md](../docs/tailcat.md)。
 
 **为什么把内核做成 Go 库而不是用 Kotlin 重写协议**：展示端要做的事（镜像会话、
 按 `(epoch, generation, seq)` 续传、合并流式增量、把工具调用排成过程组、解析
@@ -57,6 +65,12 @@ $env:ANDROID_HOME="F:\Android\Sdk"; $env:JAVA_HOME="F:\Android\Studio\jbr"
 .\gradlew.bat :app:assembleDebug
 # 产物：android/app/build/outputs/apk/debug/app-debug.apk
 ```
+
+> **体积**：加了 tailcat（tailscale + gvisor + wireguard-go）之后，AAR 从 7.6 MB
+> 涨到 36.9 MB（debug APK 约 115 MB，含四个 ABI）。三个构建入口
+> （`scripts/build-android.ps1`、`scripts/build-android.sh`、`app/build.gradle.kts` 的
+> `bindGoKernel` 任务）都带 `-s -w`，它把 .so 砍掉约四成；不要去掉。
+> 只想出手机包时可以用 `-Target android/arm64` 单 ABI 构建。
 
 Gradle 里已经接了 `bindGoKernel` 任务：`mobile/` 或 `internal/` 下的 `.go` 变化时
 会自动重新 bind，**不需要手动记着**（见下面「踩过的坑」）。

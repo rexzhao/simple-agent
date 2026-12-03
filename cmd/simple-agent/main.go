@@ -8,11 +8,15 @@ import (
 	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"simple-agent/internal/approval"
 	"simple-agent/internal/config"
 	"simple-agent/internal/host"
 	"simple-agent/internal/lan"
@@ -21,8 +25,9 @@ import (
 	"simple-agent/internal/providers"
 	"simple-agent/internal/relay"
 	"simple-agent/internal/store"
-	"simple-agent/internal/trust"
+	"simple-agent/internal/tcnet"
 	"simple-agent/internal/tools"
+	"simple-agent/internal/trust"
 	"simple-agent/internal/uiapp"
 	"simple-agent/internal/uistate"
 	"simple-agent/internal/wire"
@@ -36,6 +41,19 @@ var version = "dev"
 // 抽成函数是为了能单测：这两个参数的行为是"无论有没有别的实例在跑，
 // 都应当立刻打印并退出"。
 func handleEarlyArgs(args []string, out io.Writer) bool {
+	// --tc-print-address：打印"这次会用的 tailcat 地址"然后退出。
+	//
+	// 必须在这里（拿单实例锁**之前**）处理：最常见的用法就是"执行端正在跑，
+	// 我想看看它的地址是什么"—— 那时候锁一定拿不到。
+	//
+	// 也不启动隧道：地址由密钥文件决定，不联网就能算出来
+	// （见 tcnet.PersistedAddress）。
+	for _, arg := range args {
+		if arg == "--tc-print-address" {
+			printTailcatAddress(args, out)
+			return true
+		}
+	}
 	for _, arg := range args {
 		switch arg {
 		case "--version", "-v":
@@ -47,6 +65,46 @@ func handleEarlyArgs(args []string, out io.Writer) bool {
 		}
 	}
 	return false
+}
+
+// printTailcatAddress 实现 --tc-print-address：只读配置与密钥文件，不启动任何东西。
+func printTailcatAddress(args []string, out io.Writer) {
+	configPath := ""
+	keyName := ""
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--config", "-c":
+			if i+1 < len(args) {
+				configPath = args[i+1]
+				i++
+			}
+		case "--tc-key":
+			if i+1 < len(args) {
+				keyName = args[i+1]
+				i++
+			}
+		}
+	}
+	cfg, err := config.Load(configPath, []string{})
+	if err != nil {
+		fmt.Fprintf(out, "读取配置失败：%v\n", err)
+		os.Exit(1)
+	}
+	if keyName == "" {
+		keyName = "default"
+	}
+	keyFile := filepath.Join(cfg.DataDir, "tailcat", keyName+".private.json")
+	addr, err := tcnet.PersistedAddress(filepath.Join(cfg.DataDir, "tailcat"), keyName)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		fmt.Fprintf(out, "还没有 tailcat 密钥（%s）：第一次用 --tailcat 启动时才会生成，地址随之固定\n", keyFile)
+		os.Exit(1)
+	case err != nil:
+		fmt.Fprintf(out, "%v\n", err)
+		os.Exit(1)
+	}
+	fmt.Fprintf(out, "%s\n", addr)
+	fmt.Fprintf(os.Stderr, "# 地址来自密钥文件 %s（删掉它就会换新地址）\n", keyFile)
 }
 
 func main() {
@@ -63,6 +121,10 @@ func main() {
 	// 不建 session 目录锁，只连执行端。
 	opts := parseRemoteOptions(&args)
 	listenAddr, connectAddr := opts.listen, opts.connect
+	// viewerMode：本进程是展示端。除了 --connect，tailcat 的地址簿
+	// （--host NAME）也能让本进程成为展示端 —— 下面的单实例锁、数据目录锁、
+	// 日志角色都依赖这个判断，所以集中一处算。
+	viewerMode := connectAddr != "" || opts.host != ""
 
 	// relay 子命令：只做转发，不需要配置/会话/单实例锁
 	if opts.relayServer {
@@ -86,7 +148,7 @@ func main() {
 	// 日志；锁要是排在后面，两个实例就会同时写同一个 JSONL。
 	// 远程模式（监听/展示端）不参与本地单实例锁：一个进程可以既开执行端又开
 	// 若干个展示端。
-	if listenAddr == "" && connectAddr == "" && !opts.headless {
+	if listenAddr == "" && !viewerMode && !opts.headless && !opts.tailcat {
 		if !mygo.App.RequestSingleInstanceLock() {
 			notifyAlreadyRunning()
 			return
@@ -129,6 +191,17 @@ func main() {
 		return
 	}
 
+	// **审批队列：进程级，越早越好**。
+	//
+	// 两处都要用它，而它们的创建顺序不同：
+	//   - 执行端的网络层（admitViewer）要在有连接进来前就绪
+	//   - host.Local（广播与命令）在下面才建
+	//
+	// 所以在最前面建好、后面注入两处，而不是让任何一方自己 new。
+	approvals := approval.New(nil)
+	approvals.SetReady(func() bool { return uiReady.Load() })
+	executorApprovals = approvals
+
 	registry := cfg.Registry()
 	selection, ok := registry.Initial()
 	if !ok {
@@ -147,7 +220,7 @@ func main() {
 	var dirLock *store.DirLock
 	var catalog *store.Catalog
 	var blobs *store.Blobs
-	if connectAddr == "" {
+	if !viewerMode {
 		lock, lockErr := store.AcquireDirLock(cfg.DataDir)
 		if lockErr != nil {
 			notifyLocked(lockErr)
@@ -178,7 +251,7 @@ func main() {
 
 	// 日志同时写文件：GUI / headless 都需要事后能查看断流等失败原因
 	role := ""
-	if connectAddr != "" {
+	if viewerMode {
 		role = "viewer"
 	}
 	closeLog, logFile := setupLogging(cfg.DataDir, role)
@@ -186,19 +259,55 @@ func main() {
 	// 收发日志只写文件，不打到控制台
 	host.SetNetLogOutput(logFile)
 	host.EnableNetLog(opts.netLog)
+	// tailcat 自身的调试输出与网络收发日志同一个开关（否则一次连接几十行，
+	// 把真正有用的几行冲掉）。
+	tcnet.SetVerbose(opts.netLog)
 
 	// headless：不建窗口、不跑 mygo 事件循环，只做执行端
 	if opts.headless {
 		// 无界面时的提示写进会话即可；Remote 通知仍可经 relay 到达展示端
 		// （工具开关由 executorConfig 写进 runtime，见 toolOptionsFor）
 		os.Exit(runHeadless(&cfg, &appRuntime{registry: registry, provider: provider},
-			selection, listenAddr, opts.relay, opts.name, opts.relayToken, opts.netLog, catalog, blobs))
+			selection, listenAddr, opts.relay, opts.name, opts.relayToken, opts.netLog, catalog, blobs, opts))
 	}
 
 	// 展示端：先连上执行端，拿到 Remote 之后把它注入 uiapp（界面代码不变）。
 	var remoteHost host.Host
 	var executors uiapp.ExecutorSource
-	if connectAddr != "" {
+	// tcViewer 非空表示这次是经 tailcat 连的（下面要挂"握手被拒"的提示）。
+	var tcViewer *tailcatViewer
+	// tailcatPathKind 缓存"当前是直连还是中转"（LinkMode 每帧都被调用，
+	// 不能在里面发包；由后台轮询更新，见 pollTailcatPath）。
+	var tailcatPathKind atomic.Value
+	if opts.host != "" || tcnet.IsAddr(connectAddr) {
+		// tailcat：地址就是路由，没有 relay 的注册/心跳/路由三件套。
+		// 执行端列表改读配置里的 hosts: 地址簿（--host NAME 选一台）。
+		viewer, viewerErr := newTailcatViewer(&cfg, connectAddr, opts)
+		if viewerErr != nil {
+			showFatal(locale.Tr("dialog.config.title"), viewerErr.Error())
+			return
+		}
+		defer viewer.Close()
+		if opts.relayToken == "" && opts.host == "" {
+			log.Printf("展示端：没有给 --token —— 执行端若启动时带了 --token，这里必须给同一个" +
+				"（否则隧道通了也会被拒绝，界面上只看到空会话列表）")
+		}
+		// 口令取"这台执行端的"（地址簿里的优先于 --token）：握手有两条路径
+		// 会各自发一次 hello（我们的 Dial 一次、connManager 重连时一次），
+		// 两边用的必须是同一个。
+		remote, remoteErr := host.NewRemoteDeferredToken(viewer.Dial, post, viewer.Token())
+		if remoteErr != nil {
+			showFatal(locale.Tr("dialog.config.title"), remoteErr.Error())
+			return
+		}
+		viewer.remote = remote
+		tcViewer = viewer
+		remoteHost = remote
+		// 只有一台时不给界面列表：多一个“选择执行端”入口反而使人奇怪。
+		if viewer.hasBook() {
+			executors = viewer
+		}
+	} else if connectAddr != "" {
 		// 一条连接、一次握手分辨执行端/relay；直连时没有额外探测超时。
 		// 自动选中的执行端**固定下来**：重连只连它，绝不悄悄换成另一台机器。
 		pinned := &pinnedHost{hostID: opts.route}
@@ -315,6 +424,12 @@ func main() {
 				return "direct"
 			case LinkRelay:
 				return "relay"
+			case LinkTailcat:
+				// 直连 / 中转分开显示：两者体感差别很大，别只写"经 tailcat"。
+				if kind, _ := tailcatPathKind.Load().(string); kind != "" {
+					return "tailcat-" + kind
+				}
+				return "tailcat"
 			}
 			return ""
 		},
@@ -349,6 +464,32 @@ func main() {
 	// 想让手机在同一 WiFi 下直连时，用：
 	//   simple-agent --relay HOST:PORT --token … --listen
 	// （不带地址 = 随机端口，会经 relay 上报给展示端）
+	// tailcat 与 --listen 是**两条独立入口**，可以同时开：
+	//   --listen     局域网直连（同一 WiFi 最快，不依赖外网）
+	//   --tailcat     跨网（不要公网 relay，通常 P2P，打不通走 DERP）
+	// 两者端口互不影响（一个是本机 TCP，一个是 netstack 里的端口）。
+	if opts.tailcat {
+		// tailcat 链路本身就是 WireGuard：既加密也认证对端（地址里带预共享密钥），
+		// 所以这条路径上**不装** TLS 信任体系与 viewerGate —— 再套一层 TLS 只是
+		// 重复加密 + 多维护一套证书。认证靠「地址 + --token（+ 可选 --tc-allow）」两道锁。
+		local, isLocal := app.Host().(*host.Local)
+		if !isLocal {
+			showFatal(locale.Tr("dialog.config.title"), "当前进程不是执行端，无法启动 tailcat")
+			return
+		}
+		stop, endpoint, err := startTailcatListener(&cfg, local, post, opts)
+		if err != nil {
+			showFatal(locale.Tr("dialog.config.title"), err.Error())
+			return
+		}
+		log.Printf("tailcat：展示端用 --connect %s 连接（手机上把这段地址填进连接框）", endpoint)
+		// 地址要用户抄到另一台设备上，光在日志里（GUI 模式根本看不到控制台）
+		// 等于没有。这里同时在会话里留一条显示型提示。
+		app.NotifyDisplay(locale.Tr("notice.tailcatAddress", endpoint,
+			filepath.Join(cfg.DataDir, "tailcat", "address.txt")))
+		stopListener = stop
+		defer stopListener()
+	}
 	if listenAddr != "" {
 		// **先装信任体系再监听**：监听一开就可能有人连进来，
 		// 那时 trustStore / viewerGate 必须已就绪，否则未信任的连接会被
@@ -368,11 +509,10 @@ func main() {
 		//   - executor：viewer 验执行端，现在按 IP 记（端口可变）
 		_ = store.CleanupLegacy(trust.RoleViewer)
 		_ = store.CleanupLegacy(trust.RoleExecutor)
-		setupViewerTrust(store, func() {
-			// 有新的待确认 viewer：让界面刷一下，弹确认框
-			post(func() { app.NotifyDisplay("") })
-		})
-		app.SetViewerTrustUI(gateAdapter{gate: viewerGate})
+		// 审批队列由上面创建（进程级），这里接线即可。
+		// 不再需要"通知界面弹窗"的回调：队列变化会经 host 的广播通道
+		// 发给所有端（执行端本地 + 每个已连接的展示端）。
+		setupViewerTrust(store, approvals)
 
 		stop, port, fingerprint, err := startListener(listenAddr, app, post)
 		if err != nil {
@@ -397,6 +537,25 @@ func main() {
 	// （在此之前 Gate.Ask 返回 ErrNotReady，让调用方稍后重试）。
 	uiReady.Store(true)
 
+	// tailcat：**握手被拒**要弹一次错误（口令不对、地址簿里 token 过期）。
+	//
+	// 隧道本身是通的，所以界面只会显示"正在重试"；不把原因说出来，用户
+	// 看到的现象就是"连上了但没有会话列表"——完全猜不到是口令问题。
+	if tcViewer != nil {
+		if remote, ok := remoteHost.(*host.Remote); ok && remote != nil {
+			go pollTailcatPath(tcViewer, remote, &tailcatPathKind)
+		}
+		tcViewer.SetOnRejected(func(err error) {
+			mygo.App.WhenReady(func() {
+				_, _ = mygo.Dialog.Message(mygo.MessageOptions{
+					Type:    mygo.MessageError,
+					Title:   locale.Tr("dialog.connect.title"),
+					Message: locale.Tr("notice.tailcatRejected", err.Error()),
+				})
+			})
+		})
+	}
+
 	// **界面已经准备好，现在才真正发起连接**。
 	//
 	// 这是本次修正的核心：以前是"先连接、再建界面"，连接时若需要对端
@@ -413,9 +572,10 @@ func main() {
 		go remote.RetryNow()
 	}
 
-	// 执行端注册到 relay（有界面也可以）：断线自动重连并重新注册
+	// 执行端注册到 relay（有界面也可以）：断线自动重连并重新注册。
+	// tailcat 模式下不注册：地址本身就是路由，不需要中间人。
 	stopRelay := make(chan struct{})
-	if opts.relay != "" {
+	if opts.relay != "" && !opts.tailcat {
 		if local, ok := app.Host().(*host.Local); ok {
 			// 局域网候选地址（relay 只当地址簿，展示端连上后仍要过
 			// 同一套 token + TLS 指纹校验）。
@@ -529,6 +689,28 @@ func showFatal(title, text string) {
 		mygo.App.Exit(1)
 	})
 	_ = mygo.App.Run()
+}
+
+// pollTailcatPath 每 10 秒问一次 tailcat"现在走直连还是中转"，结果缓存起来给界面。
+//
+// 为什么轮询而不是等事件：tailcat 没有"路径变了"的回调，而它会在有流量之后
+// 把 DERP 升级成直连 —— 不主动问就永远显示刚连上那一刻的状态。
+// 每次探测只是一个 UDP 往返，代价可以忽略；它顺带还会促成升级。
+func pollTailcatPath(viewer *tailcatViewer, remote *host.Remote, store *atomic.Value) {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		if remote == nil || !remote.Connected() {
+			continue
+		}
+		path, err := viewer.Path()
+		if err != nil {
+			continue
+		}
+		if path.Kind != "" {
+			store.Store(path.Kind)
+		}
+	}
 }
 
 // errNoExecutorChosen 表示还没选执行端（界面在选择列表里）。

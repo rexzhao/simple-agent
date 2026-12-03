@@ -36,10 +36,11 @@ import (
 	"simple-agent/internal/host"
 	"simple-agent/internal/locale"
 	"simple-agent/internal/markdown"
+	"simple-agent/internal/peerverify"
 	"simple-agent/internal/providers"
 	"simple-agent/internal/relay"
+	"simple-agent/internal/tcnet"
 	"simple-agent/internal/timeline"
-	"simple-agent/internal/peerverify"
 	"simple-agent/internal/tlsx"
 	"simple-agent/internal/trust"
 	"simple-agent/internal/wire"
@@ -81,6 +82,11 @@ type Client struct {
 	executors []relay.Executor
 	// conn 记住这次连接用的参数，切换执行端时复用。
 	conn connectParams
+	// linkKind 是这次连接走的链路："tailcat" / "lan" / "relay"（空 = 没连）。
+	//
+	// 只为了界面能显示"这条连接是什么性质"——tailcat 还要再问一次
+	// "是打洞成功还是经 DERP"，那是 NetPathJSON 的事（要发一次探测包）。
+	linkKind string
 	// pendingChange 是攒着还没发的高频变化（见 emit）。
 	//
 	// 流式输出时 "conversation" 每个 token 来一次，每一次都跨 JNI 回调 +
@@ -112,6 +118,13 @@ type Client struct {
 	//
 	// Android 上的弹窗是异步的：这里阻塞等 Kotlin 侧调 ResolvePeer。
 	peerGate *peerverify.Gate
+	// tcDialer 是 tailcat 拨号器（懒创建）。
+	//
+	// **按执行端地址缓存隧道**：手机切前后台、Wi-Fi 抖动导致重连时，
+	// 复用同一条已打通的隧道，不必重新打洞（那是秒级的差别）。
+	// 它不是 TLS 那条路径的替代品：--connect 给的地址以 tc 开头时走它，
+	// 其余地址仍然走 TLS（见 ConnectTLS）。
+	tcDialer *tcnet.Dialer
 }
 
 // connectParams 是"连到哪个 relay、带什么凭据"（切换执行端时复用）。
@@ -135,13 +148,13 @@ func NewClient(listener ChangeListener, lang string, cacheDir string) *Client {
 	setupLogging(cacheDir)
 	retainLogging()
 	client := &Client{
-		post:        newPoster(),
-		listener:    listener,
-		lang:        parsed,
-		blobDir:     cacheDir,
-		parser:      markdown.NewParser(),
-		flushStop:   make(chan struct{}),
-		dataDir:     cacheDir,
+		post:      newPoster(),
+		listener:  listener,
+		lang:      parsed,
+		blobDir:   cacheDir,
+		parser:    markdown.NewParser(),
+		flushStop: make(chan struct{}),
+		dataDir:   cacheDir,
 	}
 	// 信任列表：与桌面端同一个格式（known_hosts 风格），落在 cacheDir 下。
 	//
@@ -149,6 +162,13 @@ func NewClient(listener ChangeListener, lang string, cacheDir string) *Client {
 	// 那仍然是安全的（只是烦），比直接连不上好。
 	if store, err := trust.Open(trust.DefaultPath(cacheDir)); err == nil {
 		client.trustStore = store
+		// 清掉老式"按地址记录"的条目（与桌面端 main.go 里那两行同理）：
+		// 那些记录带着当时的端口，端口一变就永远命中不了，留着只会让
+		// 排查时产生"明明记过"的错觉。
+		//   - viewer：现在按指纹记
+		//   - executor：现在按 IP 记（端口可变）
+		_ = store.CleanupLegacy(trust.RoleViewer)
+		_ = store.CleanupLegacy(trust.RoleExecutor)
 	} else {
 		log.Printf("bridge：信任列表读取失败（将每次重新确认）：%v", err)
 	}
@@ -194,12 +214,12 @@ func (c *Client) Connect(addr, route, token string) string {
 //
 // 返回 JSON（gomobile 只允许"一个值 + 可选 error"，所以打包成一个字符串）：
 //
-//	{"fingerprint":"…", "plain":true, "error":"…"}
+//		{"fingerprint":"…", "plain":true, "error":"…"}
 //
-//   - fingerprint：成功时是规范化的小写十六进制（无冒号）
-//   - plain：对端是**明文服务**（不是 TLS）——调用方应直接明文连接，
-//     不弹确认框也不报错（明文 relay 是合法用法）
-//   - error：真的连不上（超时/拒绝）
+//	  - fingerprint：成功时是规范化的小写十六进制（无冒号）
+//	  - plain：对端是**明文服务**（不是 TLS）——调用方应直接明文连接，
+//	    不弹确认框也不报错（明文 relay 是合法用法）
+//	  - error：真的连不上（超时/拒绝）
 //
 // 为什么放在 bridge 而不是手机上自己算：TLS 握手在 Go 侧
 // （gomobile 的连接逻辑在这里），手机端没有现成的 TLS 客户端栈可用。
@@ -323,6 +343,14 @@ func (c *Client) ConnectTLS(addr, route, token, fingerprint string) string {
 	// （断开在侧边抽屉里），用户会卡在一个点不动也退不出的状态。
 	c.disconnectIfConnected()
 
+	// tailcat 地址：整条链路是 WireGuard（加密 + 双向认证），不再套 TLS。
+	//
+	// 这里**不装** wire 的 TLS 拨号钩子、不走 TOFU 弹窗：隧道已经解决了
+	// "对端是谁"和"有没有人偷听"，剩下的是既有的 hello/token 口令认证。
+	if tcnet.IsAddr(addr) {
+		return c.connectTailcat(addr, token)
+	}
+
 	// **始终走 TLS**，不再有"有指纹才加密"的分支。
 	//
 	// 加密与明文严格隔离（与桌面端一致）：明文的执行端只能被明文的
@@ -421,6 +449,7 @@ func (c *Client) ConnectTLS(addr, route, token, fingerprint string) string {
 	c.mu.Lock()
 	c.remote = remote
 	c.conn = connectParams{addr: addr, token: token, fingerprint: fingerprint}
+	c.linkKind = "relay"
 	c.mu.Unlock()
 
 	remote.Subscribe(func(change host.Change) { c.onHostChange(change) })
@@ -473,6 +502,9 @@ func (c *Client) dialLANFor(hostID, token string) wire.Conn {
 				continue
 			}
 			log.Printf("展示端：已直连执行端 %s 的局域网地址 %s", hostID, addr.String())
+			c.mu.Lock()
+			c.linkKind = "lan"
+			c.mu.Unlock()
 			return conn
 		}
 	}
@@ -493,6 +525,14 @@ func (c *Client) dialLANWith(addr, fingerprint, token string, timeout time.Durat
 	if err != nil {
 		return nil, err
 	}
+	return handshakeViewerConn(raw, token)
+}
+
+// handshakeViewerConn 在一条**已建立**的连接上完成展示端握手（hello/welcome）。
+//
+// 局域网直连与 tailcat 链路共用这一份：两条路径的区别只在"连接怎么建"，
+// 握手、错误文案、welcome 垫回的处理完全一样。
+func handshakeViewerConn(raw net.Conn, token string) (wire.Conn, error) {
 	conn := wire.NewTCPConn(raw)
 	hello, _ := wire.Encode(wire.Hello{
 		Protocol: wire.Protocol, Role: "viewer", Purpose: "control",
@@ -544,10 +584,20 @@ func (c *Client) dialLANRaw(addr, fingerprint string, timeout time.Duration) (ne
 		DataDir:          c.dataDir,
 		DialTimeout:      timeout,
 		OnPeerFingerprint: func(peerAddr string, certDER []byte) error {
-			// 直连执行端：角色按 executor 记账（与 relay 分开）
+			// 直连执行端：角色按 executor 记账（与 relay 分开）。
+			//
+			// **ByIP**：执行端用 `--listen :0` 随机端口，每次重启都会换
+			// 一个。按"地址（含端口）"记的话，执行端重启一次就变成陌生
+			// 对端 —— 用户每次重启执行端都要在手机上重新确认一次指纹
+			// （与桌面端同一个症状，见 cmd/simple-agent/lan_dial.go）。
+			//
+			// 按 IP 记而不是按指纹记（ByFingerprint）：那会连"同一台机器
+			// 换了证书"也命中不了记录，告警从"指纹变了，可能冒充"降级成
+			// "首次连接"。按 IP 记保留这层告警。
 			verifier := &peerverify.Verifier{
 				Store: c.trustStore,
 				Role:  trust.RoleExecutor,
+				ByIP:  true,
 				Ask:   c.peerGate.Ask,
 			}
 			return verifier.Verify(peerAddr, certDER)
@@ -556,6 +606,110 @@ func (c *Client) dialLANRaw(addr, fingerprint string, timeout time.Duration) (ne
 	return cfg.Dial(addr)
 }
 
+// connectTailcat 连一个 tailcat 执行端（地址形如 tc… 或 tc…:7801）。
+//
+// 与 TLS 路径的差别只有两处：建连方式（隧道 vs TCP+TLS）、没有 TOFU 弹窗。
+// 之后的 Remote/镜像/事件流一字不差 —— 界面因此完全不用改。
+func (c *Client) connectTailcat(addr, token string) string {
+	// 上一轮如果是 TLS 连接（或 TLS 连接失败后留下了钩子），这里要先还原：
+	// 否则 wire.Dial 会继续按上一次的证书配置拨号，把 tailcat 地址当成 host:port。
+	c.restoreDialNow()
+	endpoint, err := tcnet.Endpoint(addr)
+	if err != nil {
+		return err.Error()
+	}
+	dialer := c.tailcatDialer()
+	dial := func() (wire.Conn, error) {
+		raw, err := dialer.Dial(endpoint)
+		if err != nil {
+			return nil, err
+		}
+		return handshakeViewerConn(raw, token)
+	}
+	remote, err := host.NewRemoteWithToken(dial, c.post.submit, token)
+	if err != nil {
+		return err.Error()
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		_ = remote.Close()
+		return "已关闭"
+	}
+	c.remote = remote
+	c.conn = connectParams{addr: addr, token: token}
+	c.linkKind = "tailcat"
+	c.mu.Unlock()
+
+	remote.Subscribe(func(change host.Change) { c.onHostChange(change) })
+	if info := remote.Info(); !info.Local {
+		c.setAllowShell(info.AllowShell)
+	}
+	c.post.submit(func() { c.emit("sessions", "") })
+	return ""
+}
+
+// tailcatDialer 取（必要时创建）tailcat 拨号器。
+func (c *Client) tailcatDialer() *tcnet.Dialer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.tcDialer == nil {
+		c.tcDialer = tcnet.NewDialer(nil)
+	}
+	return c.tcDialer
+}
+
+// NetPathJSON 返回当前连接的"路线"：走的是哪条链路、有没有打洞成功、RTT。
+//
+//	{"link":"tailcat","kind":"direct","region":"","rtt_ms":12,"endpoint":"1.2.3.4:5"}
+//	{"link":"tailcat","kind":"derp","region":"tok","rtt_ms":45}
+//	{"link":"lan"}   或 {"link":"relay"}   或 {"link":""}（没连）
+//
+// **会发一个探测包**（tailcat 的 disco ping），最多等几秒，所以调用方必须在
+// 后台线程调（Kotlin 侧走 CoreClient 的 io 线程池）。
+//
+// 为什么不用"连接时算一次然后缓存"：tailcat 会在有流量之后才把 DERP 升级成
+// 直连，刚连上那一刻多半还在中转；用户想看的时候现问一次最准。
+func (c *Client) NetPathJSON() string {
+	c.mu.Lock()
+	link := c.linkKind
+	addr := c.conn.addr
+	c.mu.Unlock()
+
+	out := netPath{Link: link}
+	if link == "" {
+		return encode(out)
+	}
+	if link != "tailcat" {
+		return encode(out)
+	}
+	endpoint, err := tcnet.Endpoint(addr)
+	if err != nil {
+		out.Error = err.Error()
+		return encode(out)
+	}
+	path, err := c.tailcatDialer().Path(endpoint)
+	if err != nil {
+		out.Error = err.Error()
+		return encode(out)
+	}
+	out.Kind = path.Kind
+	out.Region = path.Region
+	out.Endpoint = path.Endpoint
+	out.RTTMs = path.RTT.Milliseconds()
+	return encode(out)
+}
+
+// netPath 是 NetPathJSON 的结构（字段名沿用 Go 习惯，Kotlin 侧按同名解码）。
+type netPath struct {
+	Link     string `json:"link"`
+	Kind     string `json:"kind,omitempty"`
+	Region   string `json:"region,omitempty"`
+	Endpoint string `json:"endpoint,omitempty"`
+	RTTMs    int64  `json:"rtt_ms,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
 
 // plaintext 报告当前是否明连接（没有配置 TLS 指纹）。
 func (c *Client) plaintext() bool {
@@ -596,6 +750,7 @@ func (c *Client) disconnectIfConnected() {
 	c.mu.Lock()
 	remote := c.remote
 	c.remote = nil
+	c.linkKind = ""
 	c.mu.Unlock()
 	if remote == nil {
 		return
@@ -690,6 +845,13 @@ func (c *Client) Close() {
 		close(flushStop)
 	}
 	c.restoreDialNow()
+	c.mu.Lock()
+	tcDialer := c.tcDialer
+	c.tcDialer = nil
+	c.mu.Unlock()
+	if tcDialer != nil {
+		tcDialer.Close()
+	}
 	if remote != nil {
 		_ = remote.Close()
 	}
@@ -1148,6 +1310,44 @@ func (c *Client) ProcessDetailJSON(sessionID, key string) string {
 //
 // 展示端**必须**用这份：API Key 与模型配置只在执行端。
 func (c *Client) ProvidersJSON() string { return encode(c.providers()) }
+
+// ApprovalsJSON 返回执行端当前「等待用户确认」的事项。
+//
+// # 与会话状态的区别
+//
+// 会话状态按 session 拉（timelineJSON 之类），而审批**与会话无关**：
+// 手机刚连上、还没有任何会话时也可能要确认它自己的指纹。
+//
+// # 为什么结构里带了 questions
+//
+// 与 ask_user_question 用**完全相同**的形状。好处是 Android 不必为每种
+// 审批写一套界面：现有的提问面板就能渲染"标题 + 选项"。
+// 将来执行端新增一种审批（比如"现在能重启吗"），手机端旧版本也能正确显示。
+func (c *Client) ApprovalsJSON() string { return encode(c.approvals()) }
+
+// ResolveApproval 回答某条审批：optionIndex 是选中项的下标。
+//
+// 返回空串表示已提交；非空是给用户看的原因。
+//
+// **不需要重新拉连接**：执行端会广播变化，界面据此刷新列表
+// （见 onChange 里的 "approvals"）。
+func (c *Client) ResolveApproval(id string, optionIndex int) string {
+	remote := c.host()
+	if remote == nil {
+		return "还没有连接"
+	}
+	payload, err := host.EncodePayload(host.ResolveApprovalPayload{
+		ID:          id,
+		OptionIndex: optionIndex,
+	})
+	if err != nil {
+		return err.Error()
+	}
+	if _, err := remote.Submit(host.Command{Kind: "resolveApproval", Payload: payload}); err != nil {
+		return err.Error()
+	}
+	return ""
+}
 
 // InfoJSON 返回执行端信息与连接状态。
 func (c *Client) InfoJSON() string {
@@ -1608,6 +1808,15 @@ func (c *Client) providers() []host.ProviderChoice {
 		return nil
 	}
 	return remote.Providers()
+}
+
+// approvals 取执行端当前的待确认事项（没连接时为空）。
+func (c *Client) approvals() []host.ApprovalView {
+	remote := c.host()
+	if remote == nil {
+		return nil
+	}
+	return remote.Approvals()
 }
 
 // currentSession 取一个会话：优先用界面指定的，其次执行端的当前会话。

@@ -54,11 +54,15 @@ try {
     # 临时文件名必须以 .aar 结尾（gomobile 会校验扩展名）。
     $temp = Join-Path $outDir "bridge-build.aar"
     Remove-Item $temp -ErrorAction SilentlyContinue
-    # -ldflags 里的 max-page-size=16384：Go 默认按 4 KB 页对齐 PT_LOAD 段，
-    # Android 15+ 的 16 KB 页设备会拒绝加载（开机弹"此应用不符合 16 KB 对齐要求"）。
-    # 只改对齐，不影响功能。
+    # -ldflags 里两项：
+    #   -s -w：去掉符号表与 DWARF。加了 tailcat（tailscale+gvisor）之后
+    #     一个 ABI 的 .so 就有几十 MB，带上符号 AAR 是 64 MB、APK 是 198 MB；
+    #     -s -w 能把它砍掉四成多。代价是崩溃栈里只有地址、没有函数名。
+    #   -extldflags=max-page-size=16384：Go 默认按 4 KB 页对齐 PT_LOAD 段，
+    #     Android 15+ 的 16 KB 页设备会拒绝加载（开机弹"此应用不符合 16 KB 对齐要求"）。
+    #     只改对齐，不影响功能。
     $output = & $gomobile bind "-target=$Target" "-androidapi=$Api" `
-        "-ldflags=-extldflags=-Wl,-z,max-page-size=16384" `
+        "-ldflags=-s -w -extldflags=-Wl,-z,max-page-size=16384" `
         -o $temp ./mobile/bridge 2>&1
     $code = $LASTEXITCODE
     if ($output) { $output | ForEach-Object { Write-Host "  $_" } }

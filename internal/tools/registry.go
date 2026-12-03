@@ -364,6 +364,11 @@ type ImageInfo struct {
 type SearchInfo struct {
 	// Pattern 是检索的模式（界面折叠行显示）。
 	Pattern string `json:"pattern,omitempty"`
+	// Root 是实际搜索的根目录（相对工作区；完全权限下可能是绝对路径）。
+	//
+	// 调用方没给 path 时根目录是**会话当前工作目录**，界面拿不到这个值，
+	// 只能显示一个含糊的"。"。带上它，折叠行才能说清"在哪儿搜的"。
+	Root string `json:"root,omitempty"`
 	// Files 是按文件分组的命中（glob 时每个文件只有一条，Line 为 0）。
 	Files []SearchFile `json:"files,omitempty"`
 	// FileCount / HitCount 是汇总（界面直接显示，不必自己数）。

@@ -105,6 +105,11 @@ const (
 	LinkDirect
 	// LinkRelay 经 relay 中转。
 	LinkRelay
+	// LinkTailcat 经 tailcat 隧道（WireGuard；直连或 DERP 兜底）。
+	//
+	// 与 LinkDirect 的区别：那条是"同一个局域网里的普通 TCP"，这条是
+	// "打洞成功/失败都算通"的隧道，跨网可用。
+	LinkTailcat
 )
 
 var (
@@ -176,6 +181,24 @@ func dialLAN(addr address, token string) (wire.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	return handshakeViewer(raw, token)
+}
+
+// handshakeRejected 表示"连接建起来了，但执行端拒绝了握手"（多半是口令不对）。
+//
+// 与网络错误分开的理由：这种错误重试没有意义，界面必须把它说清楚。
+// 真实踩到的是 tailcat：隧道通了、握手被拒，展示端只是不停重连，
+// 用户看到的是"空会话列表"，完全猜不到是没给 --token。
+type handshakeRejected struct{ reason string }
+
+func (e *handshakeRejected) Error() string { return e.reason }
+
+// handshakeViewer 在一条**已建立**的连接上完成展示端握手（hello/welcome）。
+//
+// 单独抽出来的原因：局域网直连与 tailcat 链路都要走这一模一样的一套
+// （发 hello、等 welcome、把 welcome 垫回去）。以前它内联在 dialLAN 里，
+// 再加一条传输层就得到处复制。
+func handshakeViewer(raw net.Conn, token string) (wire.Conn, error) {
 	conn := wire.NewTCPConn(raw)
 	hello, _ := wire.Encode(wire.Hello{
 		Protocol: wire.Protocol, Role: "viewer", Purpose: "control",
@@ -198,7 +221,9 @@ func dialLAN(addr address, token string) (wire.Conn, error) {
 	_ = wire.Decode(first.Body, &welcome)
 	if welcome.Error != "" {
 		_ = conn.Close()
-		return nil, errors.New(welcome.Error)
+		// 用专门的类型包一层：调用方据此区分"链路/网络问题"（可以重试）与
+		// "执行端明确拒绝了你"（重试一万次也一样，必须让用户看到原因）。
+		return nil, &handshakeRejected{reason: welcome.Error}
 	}
 	// welcome 垫回去：连接已握手，上层不再重复 hello
 	return wire.Prefetch(conn, first), nil
@@ -241,10 +266,20 @@ func dialRaw(addr, fingerprint string) (net.Conn, error) {
 		DialTimeout: lanDialTimeout,
 	}
 	if peerGate != nil {
-		// 直连执行端时按 executor 记账（与 relay 分开）
+		// 直连执行端时按 executor 记账（与 relay 分开）。
+		//
+		// **ByIP**：执行端用 `--listen :0` 随机端口，每次重启都会换一个
+		// （见 main.go 里"执行端重启后监听端口会变"那段）。按"地址（含
+		// 端口）"记的话，重启一次就变成陌生对端 —— 用户每次重启执行端
+		// 都要在 viewer 上重新确认一次指纹（用户报告的症状）。
+		//
+		// 按 IP 记而不是按指纹记（ByFingerprint）：那会连"同一台机器换
+		// 了证书"也命中不了记录，告警从"指纹变了，可能冒充"降级成
+		// "首次连接"。按 IP 记保留这层告警。
 		verifier := &peerverify.Verifier{
 			Store: verifierStore(),
 			Role:  trust.RoleExecutor,
+			ByIP:  true,
 			Ask:   peerGate.Ask,
 		}
 		cfg.OnPeerFingerprint = verifier.Verify

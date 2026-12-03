@@ -9,6 +9,7 @@ package config
 import (
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -50,6 +51,49 @@ type Config struct {
 	Providers map[string]ProviderOverride `toml:"providers" yaml:"providers"`
 	// TLS 是可选传输加密（默认关闭，走明文 TCP）。
 	TLS TLSConfig `toml:"tls" yaml:"tls"`
+	// Hosts 是"已知执行端"地址簿（tailcat 模式用）。
+	//
+	// 有了 tailcat，执行端的地址是稳定的一串 `tc…`，所以不再需要 relay 的
+	// "注册 + 列表"那套：把地址记下来，展示端按名字选一台即可。
+	Hosts []HostEntry `toml:"hosts" yaml:"hosts"`
+}
+
+// HostEntry 是地址簿里的一台执行端。
+//
+// 只用于 tailcat 地址：普通 `host:port`（局域网/端口映射）仍然用 `--connect`，
+// 两者不混在一个列表里，免得看不出某一条到底是哪种连接方式。
+type HostEntry struct {
+	// Name 是界面/命令行里用的名字（`--host 书房`），必须唯一。
+	Name string `toml:"name" yaml:"name"`
+	// Tailcat 是执行端地址（`tc…`）。启动执行端时会打印，也写在
+	// `<data_dir>/tailcat/address.txt`。
+	Tailcat string `toml:"tailcat" yaml:"tailcat"`
+	// Port 是隧道内端口（不填 = 7801）。只有执行端用 --listen 指定了别的
+	// 端口时才需要填。
+	Port int `toml:"port" yaml:"port"`
+	// Token 是这台执行端的口令（执行端 --token）。
+	//
+	// 建议填：tailcat 地址本身就是"能连上的凭据"，口令是第二道锁。
+	Token string `toml:"token" yaml:"token"`
+}
+
+// Endpoint 返回 "tc…:端口"（端口缺省 7801）。
+func (h HostEntry) Endpoint() string {
+	port := h.Port
+	if port <= 0 {
+		port = 7801
+	}
+	return net.JoinHostPort(strings.TrimSpace(h.Tailcat), strconv.Itoa(port))
+}
+
+// FindHost 按名字查地址簿（名字为空时返回 nil）。
+func (c *Config) FindHost(name string) *HostEntry {
+	for i := range c.Hosts {
+		if c.Hosts[i].Name == name {
+			return &c.Hosts[i]
+		}
+	}
+	return nil
 }
 
 // TLSConfig 是传输加密配置。
@@ -389,7 +433,33 @@ func Load(path string, args []string) (Config, error) {
 	if cfg.DataDir == "" {
 		cfg.DataDir = DefaultDataDir()
 	}
+	if err := cfg.validateHosts(); err != nil {
+		return cfg, err
+	}
 	return cfg, nil
+}
+
+// validateHosts 检查地址簿：名字唯一、地址不为空。
+//
+// 不在这里校验 tailcat 地址的具体形态（那属于 tcnet 的事，而且地址格式
+// 是 tailcat 自己定的）；这里只拦“根本不可能可用”的配置错误，让错误在
+// 启动时就报出来，而不是等到用户点连接才失败。
+func (c *Config) validateHosts() error {
+	seen := make(map[string]bool, len(c.Hosts))
+	for i, host := range c.Hosts {
+		name := strings.TrimSpace(host.Name)
+		if name == "" {
+			return fmt.Errorf("hosts 第 %d 条没有 name", i+1)
+		}
+		if seen[name] {
+			return fmt.Errorf("hosts 里名字 %q 重复了（名字就是 --host 的取值，必须唯一）", name)
+		}
+		seen[name] = true
+		if strings.TrimSpace(host.Tailcat) == "" {
+			return fmt.Errorf("hosts 里的 %q 没有 tailcat 地址（执行端启动时会打印 tc… 开头的那串）", name)
+		}
+	}
+	return nil
 }
 
 // decode 按扩展名解析配置：.yaml/.yml 用 YAML，其它（默认 .toml）用 TOML。
@@ -490,6 +560,20 @@ func Help() string {
                      不带 --token 时 --listen 仍是无认证的（只建议在回环/隧道里用）。
                      注意：它不加密流量，只做口令校验
   --headless         不创建窗口，只作为执行端运行（配合 --listen / --relay）
+  --tailcat          执行端额外开一条 tailcat 入口（**与 --listen 并存**）：
+                     不占本机端口、不要公网 relay，
+                     启动时打印一个 tc… 地址（写进 <data_dir>/tailcat/address.txt），
+                     展示端用 --connect tc… 填这个地址就能跨网连（WireGuard 加密，
+                     先尝试 P2P 直连，打不通退回 DERP）。隧道内端口默认 7801，
+                     可用 --listen :PORT 改。链路已由 WireGuard 加密，不套 TLS
+  --tc-key NAME      tailcat 执行端密钥名（默认 default，存在 <data_dir>/tailcat/
+                     NAME.private.json）。**地址由密钥决定**：删掉密钥就换新地址
+  --tc-allow KEY     只允许指定的展示端接入（nodekey:…，可写多次；不写 = 知道
+                     地址的都能连，此时一定要配 --token）
+  --tc-print-address 打印当前密钥对应的 tailcat 地址然后退出（不联网、不建隧道）。
+                     地址由密钥决定：执行端正在跑也能查，用来确认"地址固定了没"
+  --host NAME        展示端连接 hosts 地址簿里的某台执行端（见配置文件 hosts:）
+                     （也可直接 --connect tc…:7801；两者都走 tailcat）
   --name NAME        执行端在 relay 上的名字（默认主机名；同名会被 relay 拒绝）
   --net-log          打印网络收发日志（每个包的 kind/字节数，排查连接用）
   --tls              开启传输加密（服务端）：证书自动生成到 <data_dir>/tls/ 并复用，
@@ -510,6 +594,13 @@ func Help() string {
 
 配置文件：` + DefaultPath() + `
   （YAML 格式；旧版 simple-agent.toml 仍然能读）
+
+地址簿（tailcat 模式下的"执行端列表"，取代 relay 的自动发现）：
+  hosts:
+    - name: 书房
+      tailcat: tcXXXXXXXXXXXXXXXXXXXX          # 执行端启动时打印的地址
+      token: 同一个口令                         # 执行端的 --token
+
 环境变量：
   DEEPSEEK_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY / MOONSHOT_API_KEY
   ZHIPU_API_KEY / DASHSCOPE_API_KEY     提供商凭据
@@ -518,6 +609,8 @@ func Help() string {
   SIMPLE_AGENT_MAX_TOOL_ROUNDS=N        工具轮数上限
   SIMPLE_AGENT_DATA=DIR                 数据目录
   SIMPLE_AGENT_LANG=auto|zh|en          界面语言（默认 auto，跟随系统）
+  SIMPLE_AGENT_TC_VERBOSE=1            打开 tailcat 自身的调试输出（DERP/打洞明细；
+                                       桌面上 --net-log 也会打开它）
 `
 }
 

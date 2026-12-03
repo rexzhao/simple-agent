@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Stop
 import com.simpleagent.viewer.BuildConfig
+import com.simpleagent.viewer.data.NetPathInfo
 import com.simpleagent.viewer.ui.chat.ChatScrollController
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -139,15 +140,29 @@ fun ViewerScreen(viewModel: ViewerViewModel) {
         if (state.reconnecting) {
             ReconnectingBanner()
         }
+        // **待用户确认的事项**：有才显示（空时整块不占空间）。
+        //
+        // 放在顶部而不是抽屉里：手机上抽屉藏得深，而"有人在等授权"
+        // 是有时效的 —— 用户没看到，对面就一直连不上。
+        ApprovalList(
+            approvals = state.approvals,
+            onOpen = viewModel::openApproval,
+        )
         ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
             ModalDrawerSheet(drawerContainerColor = androidx.compose.material3.MaterialTheme.colorScheme.surface) {
+                // 抽屉一打开就问一次"现在走的是直连还是中转"：
+                // 不做轮询（每个探测都要发一个包），用户想看的时候现问最准。
+                LaunchedEffect(drawerState.isOpen) {
+                    if (drawerState.isOpen) viewModel.refreshNetPath()
+                }
                 SessionDrawer(
                     sessions = state.sessions,
                     activeId = state.activeSessionId,
                     executors = state.executors,
                     currentHostId = state.currentHostId,
+                    netPath = state.netPath,
                     onSelect = {
                         viewModel.selectSession(it)
                         scope.launch { drawerState.close() }
@@ -242,6 +257,18 @@ fun ViewerScreen(viewModel: ViewerViewModel) {
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(padding),
+            )
+        }
+        // **审批确认框**：只在用户点了列表项时出现（不自动弹）。
+        //
+        // 按 id 找回那一条：列表可能已经变了（别的端先回答了），
+        // 那时 openId 会被 refreshApprovals 清掉，这里自然不会渲染。
+        val open = state.approvals.firstOrNull { it.id == state.approvalOpenId }
+        if (open != null) {
+            ApprovalDialog(
+                item = open,
+                onResolve = { optionIndex -> viewModel.resolveApproval(open.id, optionIndex) },
+                onDismiss = viewModel::closeApproval,
             )
         }
         }
@@ -621,21 +648,22 @@ private fun ConnectScreen(
     ) {
         Text("simple-agent", fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
         Text(
-            "连接执行端或 relay。执行端可用 `simple-agent --headless --relay HOST:PORT --token 口令` 启动。",
+            "连接执行端：跨网直连用 --headless --tailcat --token 口令（把打印出来的 tc… 地址填到下面）；" +
+                "局域网或经 relay 用 --headless --listen --relay HOST:PORT --token 口令。",
             fontSize = 13.sp,
             color = ViewerColors.muted,
         )
         OutlinedTextField(
             value = state.addr,
             onValueChange = onAddr,
-            label = { Text("relay 地址（host:port）") },
+            label = { Text("执行端地址（tc… 或 host:port）") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
             value = state.token,
             onValueChange = onToken,
-            label = { Text("relay token（没有就留空）") },
+            label = { Text("口令 token（没有就留空）") },
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
             modifier = Modifier.fillMaxWidth(),
@@ -679,6 +707,53 @@ private fun ConnectScreen(
     }
 }
 
+/**
+ * 抽屉顶部的连接路线行。
+ *
+ * 文案刻意不用"直连/DERP"这种术语堆砌，而是"打洞成功 / 经中转"——
+ * 用户关心的是"快不快、要不要担心绕一圈公网"。
+ *
+ * **故意不显示 RTT**：这个数字来自 tailcat 的 disco ping，它内部会重试若干轮
+ * （刚连上、或路径正在从 DERP 升级时），实测能报出 800ms / 3.4s 这种被放大的
+ * 值 —— 而实际上界面操作是流畅的。显示一个不准的数字比不显示更糟。
+ */
+@Composable
+private fun NetPathRow(path: NetPathInfo) {
+    val (text, color) = when {
+        path.link == "tailcat" && path.kind == "direct" ->
+            "打洞成功 · 直连" to ViewerColors.accent
+        path.link == "tailcat" && path.kind == "derp" -> {
+            // 只显示像"tok"这样的区域码：自建 derper 的密钥里常常没有 RegionCode，
+            // 那时 tailscale 会填一个纯数字，显示出来只是噪音。
+            val region = if (path.region.any { it.isLetter() }) "（${path.region}）" else ""
+            "经 DERP 中转$region" to ViewerColors.muted
+        }
+        path.link == "tailcat" -> "tailcat 隧道（路径未知）" to ViewerColors.muted
+        path.link == "lan" -> "局域网直连" to ViewerColors.accent
+        path.link == "relay" -> "经 relay 中转" to ViewerColors.muted
+        path.error.isNotBlank() -> "路径未知：${path.error}" to ViewerColors.muted
+        else -> return
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .background(color, shape = androidx.compose.foundation.shape.CircleShape),
+        )
+        Text(
+            text = text,
+            fontSize = 12.sp,
+            color = color,
+            modifier = Modifier.padding(start = 8.dp),
+        )
+    }
+}
+
 // ---- 会话抽屉 ----
 
 @Composable
@@ -687,6 +762,8 @@ private fun SessionDrawer(
     activeId: String,
     executors: List<ExecutorChoice>,
     currentHostId: String,
+    /** 当前连接路线（直连 / 中转）；null = 还没探测出来。 */
+    netPath: NetPathInfo?,
     onSelect: (String) -> Unit,
     onNew: () -> Unit,
     /** 在指定项目里新建会话（参数是 workspace 路径）。 */
@@ -706,6 +783,9 @@ private fun SessionDrawer(
             // 所以这里必须有新建入口，否则手机端没法开始第一轮对话。
             TextButton(onClick = onNew) { Text("新建", fontSize = 13.sp) }
         }
+        // **连接路线**：tailcat 打洞成功 vs 经 DERP 中转，体验差别很大
+        // （直连几毫秒；经中转可能上百毫秒且受共享带宽限制），所以要让用户看得到。
+        netPath?.let { path -> NetPathRow(path) }
         HorizontalDivider(color = ViewerColors.muted.copy(alpha = 0.2f))
         // 执行端切换：经 relay 连且有多台时才出现。
         // 一台时也显示当前是哪台（让用户知道连的是哪个 host），但不给切换按钮。

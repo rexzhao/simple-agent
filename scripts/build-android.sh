@@ -154,13 +154,17 @@ if [ "$BUILD_AAR" = 1 ]; then
     TMP_AAR=android/app/libs/bridge-build.aar
     rm -f "$TMP_AAR"
     # 必须先写临时文件：见文件头注释的坑 2
-    # -ldflags 里的 max-page-size=16384：Go 默认按 4 KB 页对齐 PT_LOAD 段，
-    # Android 15+ 的 16 KB 页设备会拒绝加载（开机弹"此应用不符合 16 KB 对齐要求"）。
-    # 只改了对齐，不影响功能。
+    # -ldflags 里两项：
+    #   -s -w：去掉符号表与 DWARF。加了 tailcat（tailscale+gvisor）之后
+    #     一个 ABI 的 .so 就有几十 MB，带上符号 AAR 是 64 MB、APK 是 198 MB；
+    #     -s -w 能把它砍掉四成多。代价是崩溃栈里只有地址、没有函数名。
+    #   -extldflags=max-page-size=16384：Go 默认按 4 KB 页对齐 PT_LOAD 段，
+    #     Android 15+ 的 16 KB 页设备会拒绝加载（开机弹"此应用不符合 16 KB 对齐要求"）。
+    #     只改了对齐，不影响功能。
     if ! CGO_ENABLED=0 "$GOMOBILE" bind \
         -target=android/arm64,android/arm,android/amd64,android/386 \
         -androidapi=24 \
-        -ldflags="-extldflags=-Wl,-z,max-page-size=16384" \
+        -ldflags="-s -w -extldflags=-Wl,-z,max-page-size=16384" \
         -o "$TMP_AAR" ./mobile/bridge; then
         rm -f "$TMP_AAR"
         echo "gomobile bind 失败" >&2

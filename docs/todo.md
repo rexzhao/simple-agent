@@ -5,6 +5,32 @@
 
 ---
 
+## 0. tailcat 的后续（已可用，这几件没做）
+
+**状态**：主功能已完成（`docs/tailcat.md`）
+**提出**：2026-12-03
+
+### 已完成
+
+执行端 `--tailcat`、展示端 `--connect tc…` / 地址簿 `hosts:` + `--host`、
+桌面与 Android 都能连；address.txt 落盘、地址跨重启稳定、`--tc-allow` 白名单、
+`-s -w` 控制体积、端到端测试（`TC_E2E=1 go test ./...`）。
+
+### 没做的（想做时从这里接）
+
+1. **手机端没有地址簿**。现在只能手输/粘贴 `tc…`（会记在 SharedPreferences），
+   或「导入配置」传一份 JSON。要做成桌面那样的列表，需要 Kotlin 侧存储 +
+   连接页多一个列表项，Android 的 `ExecutorsJSON` 目前只认 relay。
+2. **没有探活**。地址簿里 `Online` 恒为 true（tailcat 无注册中心）。想要
+   "这台在不在线"就得逐台 `Ping`（每次约 1~3 秒），界面上怎么呈现要先定。
+3. **release APK 还能更小**：按 ABI 分包（`splits { abi { ... } }`）+ release
+   `strip` 之后，单机装包能再小一半以上。
+4. **`--tc-allow` 没有管理界面**：只能在命令行/配置里写 node key，展示端的
+   node key 目前要自己去日志里抄。
+5. iOS 没做。tailcat 自带 `swift/` 的 `TailcatKit`（iOS 17+），要的话起点很低。
+
+---
+
 ## 1. 桌面版输入框草稿没有绑定会话
 
 **状态**：✅ 已完成（待真机确认）
