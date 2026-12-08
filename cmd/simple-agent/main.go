@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -786,6 +787,21 @@ func maxOutputFor(registry *providers.Registry, sel providers.Selection) int {
 	return entry.Config.MaxOutputOf(sel.Model)
 }
 
+// costFor 返回某模型的价格（未配置 = 零值 = 不显示花费）。
+func costFor(registry *providers.Registry, sel providers.Selection) providers.ModelCost {
+	if registry == nil {
+		return providers.ModelCost{}
+	}
+	entry, ok := registry.Get(sel.ProviderID)
+	if !ok {
+		return providers.ModelCost{}
+	}
+	if model, found := entry.Config.Model(sel.Model); found {
+		return model.Cost
+	}
+	return providers.ModelCost{}
+}
+
 // visionFor 返回某模型是否支持图片（未配置 = 不支持）。
 func visionFor(registry *providers.Registry, sel providers.Selection) bool {
 	if registry == nil {
@@ -836,53 +852,104 @@ func localConfigFor(injected host.Host, local host.Config) *host.Config {
 
 // systemPrompt 组合系统提示。
 //
-// 结构对齐 deepseek-harness 的提示词分层：
-//   - 固定身份与基本约定（相当于 HARNESS_IDENTITY + persona）；
-//   - **工具使用指导**：从实际注册的工具里取（`tools.GuidanceSection`），
-//     所以关掉 shell 时不会再有 bash/pwsh 的指导——这是 dsh 的
-//     「段落随工具可见性消失」性质，也是之前手写两份提示词最容易漏的地方；
-//   - 用户自己追加的 `system_prompt`。
+// 结构（参照 FreeHand 的 `prompt.md`，它整份只有 7 行、约 200 词）：
 //
-// 工具指导用英文：这些句子直接取自 dsh 的原文，保持逐字一致便于与上游对照。
+//   - **运行时描述**：框架做什么、不做什么。**不写工作流、不写"先做什么再
+//     做什么"** —— 主流 harness 把这些塞进提示词，对强模型是拐杖变笼子；
+//   - **少量硬约束**：语言、路径约定、危险操作要问。这些不是"策略"，是
+//     宿主环境的事实与安全边界，模型无从自行推断（FreeHand 跑在一次性容器
+//     里所以不需要，我们跑在用户自己的机器上，必须有）；
+//   - **工具指导**：从实际注册的工具里取（`tools.GuidanceSection`），所以工具
+//     被关掉时对应段落自动消失；
+//   - 用户自己追加的 `system_prompt` 放在最后。
+//
+// 工具指导用英文：这些句子直接取自上游的原文，保持逐字一致便于对照。
 func systemPrompt(cfg config.Config) string {
-	base := `你是 simple-agent，一个运行在用户本机的桌面 AI 助手。
-- 用中文回答，除非用户使用其它语言。`
-	if cfg.AllowShell {
-		// 完全权限：路径工具不再限制在工作区内，说清楚模型才敢用绝对路径
-		base += `
-- 路径优先使用相对会话工作目录的相对路径；确有必要时可以访问工作区外的路径（绝对路径也行），但要在回复里说明访问了什么、为什么。`
-	} else {
-		base += `
-- 路径一律使用相对会话工作目录的相对路径（工作区外的路径不可访问）。`
+	// 正文**逐字对齐** FreeHand 的 prompt.md（microsoft/FreeHand，7 行约 200 词）。
+	//
+	// 为什么照抄而不"改写成中文"：那份提示词的每一句都在做减法 ——
+	// 不写工作流、不列规则、不教模型怎么想，只陈述"你是什么、有什么工具、
+	// 上下文归你管"。翻译的过程最容易不自觉地加回「应该先…」这类拐杖，
+	// 而对强模型来说，拐杖就是笼子。
+	//
+	// transcript_path 那段**暂时不写**：它依赖"会话编辑"工具（模型直接改
+	// transcript 来删/缩短/重排上下文），那批工具还没做。现在写等于承诺一个
+	// 做不到的能力。等工具就位后再补。
+	lines := []string{
+		"You are a coding agent. You run inside a minimal framework: one loop that sends " +
+			"this conversation to you, executes the tools you call, and appends their results. " +
+			"Nothing else is decided for you. How you approach the task, how you use your context, " +
+			"and so on are all yours to manage. We do not restrict how you complete the task; " +
+			"your goal is to complete it as efficiently and accurately as possible, giving it your best effort.",
 	}
-	base += `
-- 任务步骤较多时先用 todo_write 列出计划，并在推进过程中更新状态。`
-	if !cfg.AllowShell {
-		// 工具不可用时要说清楚：否则模型会去调用一个不存在的工具反复试错
-		base += `
-- 命令执行当前**不可用**：不要调用 bash/pwsh，改用文件与搜索工具。`
-	} else {
-		base += `
-- 执行命令前先说明目的；危险操作（删除、覆盖、安装）要先征得用户同意。`
-	}
-	if cfg.DisableWebFetch {
-		base += `
-- 联网抓取当前**不可用**：不要调用 web_fetch，只能依据用户提供的内容与本地文件回答。`
-	}
-	// 指导从**实际注册的工具**里取：没有配置搜索凭据时 web_search 不在表里，
-	// 它的指导也就不会出现（模型不会去调一个不存在的工具）。
+
+	// Tool: 段落按**实际注册**的工具生成 —— 工具表变了这里跟着变，
+	// 不会出现"提示词说有 read 工具、实际没有"的错位。
 	options := tools.Options{
 		AllowShell: cfg.AllowShell,
 		WebFetch:   !cfg.DisableWebFetch,
 		Searcher:   searchBackend(),
+		Minimal:    cfg.MinimalTools,
 	}
-	if guidance := tools.GuidanceSection(tools.BuiltinWith(options)); guidance != "" {
-		base += "\n\n" + guidance
+	if names := toolNames(tools.BuiltinWith(options)); len(names) > 0 {
+		lines = append(lines, "Tool: "+strings.Join(names, ", ")+".")
 	}
+
+	// 下面几段是**我们加**的：原项目跑在一次性容器里，不需要；
+	// 我们跑在用户自己的机器上，这些是宿主环境的事实与安全边界，
+	// 模型无从自行推断。用英文与正文保持一致。
+	if cfg.AllowShell {
+		lines = append(lines,
+			"You run on the user's own machine. Prefer paths relative to the session working "+
+				"directory; when you must reach outside it (absolute paths are fine), say in your "+
+				"reply what you accessed and why. Before running a command, state its purpose; for "+
+				"destructive operations (delete, overwrite, install) get the user's consent first.")
+	} else {
+		lines = append(lines,
+			"You run on the user's own machine. Use paths relative to the session working directory "+
+				"only (outside it is not accessible). Command execution is currently unavailable: "+
+				"do not call bash.")
+	}
+	if cfg.DisableWebFetch {
+		lines = append(lines,
+			"Network fetching is currently unavailable: do not call web_fetch; answer from the "+
+				"user's input and local files.")
+	}
+	// 回合终止规则：原项目靠"不带工具调用就退出进程"隐式表达；我们是长驻会话，
+	// 必须显式说清楚，否则模型说完一句话就停下来等人。
+	lines = append(lines,
+		"When the task is done, reply without calling a tool: that reply ends the turn, so say "+
+			"what was produced and where. If the task is not done, put your next action in the "+
+			"same reply as the tool call.")
+	// 计量行：不说明的话，模型不知道那行数字是给它看的。
+	lines = append(lines,
+		"After each turn the framework appends one line with the turn number, the current "+
+			"context size, tokens and cost so far, and elapsed time.")
+	// 回复语言跟着用户走（提示词本身保持英文）。
+	lines = append(lines, "Reply in the language the user writes in.")
+
+	base := strings.Join(lines, "\n\n")
 	if prompt := cfg.SystemPrompt; prompt != "" {
 		base += "\n\n" + prompt
 	}
 	return base
+}
+
+// toolNames 返回注册工具的名字（按注册顺序，去重）。
+//
+// 提示词里的 "Tool: bash." 由它生成：**不要在这里写死工具名**，
+// 否则关掉某个工具后提示词仍会宣称它存在。
+func toolNames(list []*tools.ToolDef) []string {
+	seen := make(map[string]bool, len(list))
+	names := make([]string, 0, len(list))
+	for _, tool := range list {
+		if seen[tool.Name] {
+			continue
+		}
+		seen[tool.Name] = true
+		names = append(names, tool.Name)
+	}
+	return names
 }
 
 // providerChoices 构造界面上可选的提供商与模型（只含已配置的，外加模拟）。

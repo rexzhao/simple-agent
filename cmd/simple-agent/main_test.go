@@ -41,7 +41,7 @@ func TestHandleEarlyArgs(t *testing.T) {
 	}
 
 	// 帮助信息里要有版本/配置说明，避免打印空内容
-	if !strings.Contains(config.Help(), "--allow-shell") {
+	if !strings.Contains(config.Help(), "--workspace") {
 		t.Fatal("帮助信息应包含参数说明")
 	}
 }

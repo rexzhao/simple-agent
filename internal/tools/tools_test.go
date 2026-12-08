@@ -695,21 +695,49 @@ func errorsIsCanceled(err error) bool {
 }
 
 func echoCommand(text string) string {
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" && shellIsCmd() {
 		return "echo " + text
 	}
 	return "echo " + text
 }
 
+// shellIsCmd 报告 Windows 上的 bash 工具是否退回了 cmd.exe（没有 Git Bash）。
+//
+// 测试要跟着**实际解释器**走：Git Bash 下 `cd`、`for /L` 都是错的语法。
+func shellIsCmd() bool {
+	if runtime.GOOS != "windows" {
+		return false
+	}
+	return os.Getenv("SIMPLE_AGENT_TEST_NO_GIT_BASH") != "" ||
+		os.Getenv("SIMPLE_AGENT_GIT_BASH") == "-" ||
+		!hasGitBash()
+}
+
+// hasGitBash 与 tools 包内的判定保持一致（只看默认安装位置与显式环境变量）。
+func hasGitBash() bool {
+	if custom := os.Getenv("SIMPLE_AGENT_GIT_BASH"); custom != "" {
+		_, err := os.Stat(custom)
+		return err == nil
+	}
+	for _, env := range []string{"ProgramFiles", "ProgramFiles(x86)", "LocalAppData"} {
+		if base := os.Getenv(env); base != "" {
+			if _, err := os.Stat(filepath.Join(base, "Git", "bin", "bash.exe")); err == nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func cwdCommand() string {
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" && shellIsCmd() {
 		return "cd"
 	}
 	return "pwd"
 }
 
 func slowCommand() string {
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" && shellIsCmd() {
 		return "ping -n 20 127.0.0.1 > nul"
 	}
 	return "sleep 20"
@@ -752,6 +780,8 @@ func timeoutAfter(seconds int) <-chan struct{} {
 
 // 回归（opus P1-1）：Windows 上 exec.Command 的拼参数会把 " 转义成 \"，
 // 而 cmd.exe 不认 CommandLineToArgvW 规则，导致带引号的命令全出错。
+//
+// 现在 Windows 优先走 Git Bash：两种解释器下引号都必须原样到达命令行。
 func TestShellQuotingOnWindows(t *testing.T) {
 	tc := newCtx(t, true)
 	cases := []struct {
@@ -761,25 +791,30 @@ func TestShellQuotingOnWindows(t *testing.T) {
 	}{
 		{
 			name:    "引号与空格",
-			command: `echo "a b" & echo done`,
-			want:    []string{`"a b"`, "done"},
+			command: `echo "a b" && echo done`,
+			want:    []string{`a b`, "done"},
 		},
 		{
 			name:    "引号内中文",
 			command: `echo "中文 混合 ascii"`,
-			want:    []string{`"中文 混合 ascii"`},
+			want:    []string{`中文 混合 ascii`},
 		},
 		{
 			name:    "引号内含与号",
 			command: `echo "x & y"`,
-			want:    []string{`"x & y"`},
+			want:    []string{`x & y`},
 		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			out := mustOutput(t, tc, "bash", tools.Args{"command": c.command})
+			command := c.command
+			if runtime.GOOS == "windows" && shellIsCmd() {
+				// cmd.exe 不认 && 之外的 POSIX 写法，这里用它的等价语法
+				command = strings.ReplaceAll(command, "&&", "&")
+			}
+			out := mustOutput(t, tc, "bash", tools.Args{"command": command})
 			if strings.Contains(out, `\"`) {
-				t.Fatalf("引号被转义破坏（Go 拼参数规则进了 cmd）：%q", out)
+				t.Fatalf("引号被转义破坏（Go 拼参数规则进了 shell）：%q", out)
 			}
 			for _, want := range c.want {
 				if !strings.Contains(out, want) {
@@ -791,23 +826,66 @@ func TestShellQuotingOnWindows(t *testing.T) {
 }
 
 // 回归（opus P1-2）：输出必须限流读取，不能先整读再截断（会让 OOM）。
+//
+// 截断策略参照 FreeHand：**中间截断**（保头保尾），而不是只留前 40KB ——
+// 编译错误、测试失败汇总都在末尾，砍尾巴等于把最有用的部分丢掉。
 func TestShellOutputIsCapped(t *testing.T) {
 	tc := newCtx(t, true)
-	// 输出远超上限（约 1MB 的中文），断言被截断且带原始大小提示
-	command := `for /L %i in (1,1,3000) do @echo 这是一行很长的中文输出用于测试截断上限`
-	if runtime.GOOS != "windows" {
-		command = `for i in $(seq 1 3000); do echo "这是一行很长的中文输出用于测试截断上限"; done`
+	// 输出远超上限（约 1MB 的中文）
+	command := `for i in $(seq 1 3000); do echo "这是一行很长的中文输出用于测试截断上限"; done`
+	if runtime.GOOS == "windows" && shellIsCmd() {
+		command = `for /L %i in (1,1,3000) do @echo 这是一行很长的中文输出用于测试截断上限`
 	}
 	out := mustOutput(t, tc, "bash", tools.Args{"command": command})
 	if len(out) > 200_000 {
 		t.Fatalf("输出未被截断：%d 字节", len(out))
 	}
-	if !strings.Contains(out, "已截断") {
-		t.Fatalf("应提示已截断：%q", out[:min(len(out), 200)])
+	if !strings.Contains(out, "已省略") {
+		t.Fatalf("应提示中间部分已省略：%q", out[:min(len(out), 200)])
+	}
+	// 头尾都要在：末尾那行是模型判断"命令有没有跑完"的依据
+	if !strings.Contains(out, "用于测试截断上限") {
+		t.Fatalf("被截断的输出应保留有效内容：%q", out[:min(len(out), 200)])
 	}
 	// 截断处不能出现半个 UTF-8 字符
 	if !utf8.ValidString(out) {
 		t.Fatal("截断后出现非法 UTF-8（应退回完整字符边界）")
+	}
+}
+
+// 超长输出要**落盘**并把路径告诉模型（否则中间那段永久丢失）。
+func TestShellOutputSpillsFullText(t *testing.T) {
+	if testing.Short() {
+		t.Skip("耗时用例")
+	}
+	tc := newCtx(t, true)
+	stateDir := t.TempDir()
+	tc.SetStateDir(stateDir)
+
+	command := `for i in $(seq 1 3000); do echo "line $i 这是一行很长的中文输出用于测试落盘"; done`
+	if runtime.GOOS == "windows" && shellIsCmd() {
+		command = `for /L %i in (1,1,3000) do @echo line %i 这是一行很长的中文输出用于测试落盘`
+	}
+	out := mustOutput(t, tc, "bash", tools.Args{"command": command})
+
+	// 提示里必须给出完整输出的路径，且文件确实存在、比上下文里那份更长
+	marker := "完整输出："
+	index := strings.Index(out, marker)
+	if index < 0 {
+		t.Fatalf("超长输出应给出落盘路径：%q", out[:min(len(out), 200)])
+	}
+	// 路径后面还跟着说明文字（"（可用 read/grep 查看）"），按左括号切
+	path := out[index+len(marker):]
+	if cut := strings.IndexAny(path, "（）；)"); cut >= 0 {
+		path = path[:cut]
+	}
+	path = strings.TrimSpace(path)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("落盘文件应可读（%s）：%v", path, err)
+	}
+	if len(data) <= len(out) {
+		t.Fatalf("落盘应是完整输出：文件 %d 字节 vs 上下文 %d 字节", len(data), len(out))
 	}
 }
 

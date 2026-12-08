@@ -497,7 +497,9 @@ func IsPendingResult(part message.Part) bool {
 func HistoryForRequest(history []message.Message) []message.Message {
 	out := make([]message.Message, 0, len(history))
 	for _, msg := range history {
-		if msg.DisplayOnly() {
+		// display_only：只给用户看（例如展示的图）；deleted：模型自己删掉的。
+		// 两者都不进请求，但语义不同（见 message.MetadataDeleted 的注释）。
+		if msg.DisplayOnly() || msg.DeletedFromContext() {
 			continue
 		}
 		pending := false

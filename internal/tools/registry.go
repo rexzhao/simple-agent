@@ -126,6 +126,12 @@ type ToolContext struct {
 	Subagent SubagentHost
 	// Sessions 是会话管理能力（新建会话等）。nil 表示不可用。
 	Sessions SessionHost
+	// ContextEditor 是"编辑当前会话上下文"的能力（删消息 / 修剪工具输出 / 检索归档）。
+	//
+	// nil 表示不可用（测试、展示端），此时三个上下文工具会明确报"不可用"，
+	// 而不是静默失败。与 Subagent / Sessions 同一套接口注入模式：
+	// tools 包不能依赖 host（会成环），只声明最小能力。
+	ContextEditor ContextHost
 	// Role 是当前会话在父子关系里的角色。
 	//
 	// **为什么要存在这里**：工具集有两份使用者 —— driver 生成给模型的清单，
@@ -137,6 +143,13 @@ type ToolContext struct {
 
 	mu    sync.Mutex
 	state SessionState
+	// stateDir 是本会话的数据目录（日志所在处），用来落盘"完整工具输出"。
+	//
+	// 为什么放在工具上下文里：工具跑在后台 goroutine，宿主只把 ToolContext
+	// 交给运行时（见 host.Config.Runtime）；要落盘就得从这里拿到一个**已经
+	// 存在的**目录，而不是让工具层自己去猜数据布局。空串 = 不可用（测试、
+	// 尚未持久化的会话），此时只做截断、不写文件。
+	stateDir string
 }
 
 // SetRole 设置会话角色（宿主在挂工具时调用）。
@@ -156,6 +169,28 @@ func (tc *ToolContext) RoleOf() SubagentRole {
 		return RoleRoot
 	}
 	return tc.Role
+}
+
+// SetStateDir 设置本会话的数据目录（完整工具输出的落盘位置）。
+//
+// 由宿主在会话持久化之后调用；传空串表示"落不了盘"（工具仍会截断输出）。
+func (tc *ToolContext) SetStateDir(dir string) {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	tc.stateDir = dir
+}
+
+// StateDir 返回本会话的数据目录（空 = 不可用）。
+func (tc *ToolContext) StateDir() string {
+	if tc == nil {
+		return ""
+	}
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	return tc.stateDir
 }
 
 // SubagentHost 是 tools 包对"父子会话通讯"的最小要求（由 host 实现）。
@@ -729,6 +764,24 @@ type Options struct {
 	// 与 WebFetch 分开：抓取是普通 HTTP、不需要任何凭据；搜索要走 DeepSeek
 	// Search API，没 Key 就干脆不注册（注册了每次报"没配 Key"会让模型反复试错）。
 	Searcher *web.Searcher
+	// ContextEditing 注册上下文编辑工具（prune_tool_output / delete_messages /
+	// context_list / search_archive）。
+	//
+	// 默认关闭，由宿主按"是否提供了 ContextHost"决定打开：没有宿主时注册这些
+	// 工具只会让模型看到一堆用不了的接口（每次请求都白带 schema）。
+	ContextEditing bool
+	// Minimal 为真时**只注册 shell 工具**（bash，Windows 下再加 pwsh），
+	// 其余工具全部不注册。
+	//
+	// 为什么要这个开关：模型的工具越多，系统提示与 schema 越长，模型在
+	// "该用哪个工具"上花的心思也越多。FreeHand 的结论是**能力强**的模型
+	// 用一个 bash 就够（读写文件、检索、跑测试都能组合出来），而弱模型反
+	// 而需要预设工具当拐杖。所以这是一个可配置的取舍，不是删功能：
+	//
+	//   - 其它工具的代码与测试**都还在**（内置工具表 Builtin 不变），
+	//     `minimal_tools: false` 就整套回来，不会因为切换而丢能力；
+	Minimal bool
+
 	// NoSpawn 为真时**不注册** new_session（子会话用它）。
 	//
 	// 为什么不只是把 SessionHost 置空让工具报错：那样工具仍出现在模型
@@ -759,6 +812,35 @@ const (
 
 // BuiltinWith 按显式开关构造工具集（生产入口用这个）。
 func BuiltinWith(opts Options) []*ToolDef {
+	if opts.Minimal {
+		// Minimal 不再依赖 AllowShell：allow_shell 已取消（bash 恒可用）。
+		//
+		// 以前的兜底是 `opts.Minimal && opts.AllowShell`，理由是"只关 shell
+		// 又开 Minimal 会让模型一个工具都没有"。现在 bash 始终可用，这个
+		// 组合不存在了；留着它反而成为"Minimal 悄悄失效"的隐患 ——
+		// Options 零值 AllowShell=false 会让最小表退回完整表。
+		//
+		// **但上下文编辑工具要留下来**：它不是"又一个文件操作工具"，
+		// 而是模型管理自己上下文的手段（删没用的历史、检索已归档的内容）。
+		// 去掉它就等于取消了这项能力本身，与 FreeHand "只留 bash"
+		// 的初衷（降低工具选择成本）并不冲突 —— 它们只有 4 个，
+		// 且都围绕同一件事。
+		// shell 与 read_image 是**常驻工具**：一个运行命令，一个看图。
+		//
+		// read_image 不能用 bash 代替：模型要“看”一张图，得让它作为图片
+		// 进入下一轮请求（base64 + 下采样）—— shell 只能输出文本。
+		// 它也不是“又一个文件操作工具”（那些确实可以用 cat/sed 替代）。
+		//
+		// 不锁 Vision：没开视觉时工具仍在，调用会报明确错误（界面也会提示）。
+		// 不注册反而更糟：模型看不到它、也不知道为什么看不到，只能去猜。
+		list := shellTools(true, false)
+		list = append(list, readImageTool(true))
+		if opts.ContextEditing {
+			list = append(list, contextListTool(), pruneToolOutputTool(),
+				deleteMessagesTool(), searchArchiveTool())
+		}
+		return list
+	}
 	list := []*ToolDef{
 		readTool(opts.AllowShell),
 		readImageTool(opts.AllowShell),
@@ -788,6 +870,14 @@ func BuiltinWith(opts Options) []*ToolDef {
 	if !opts.NoSpawn && opts.Role != RoleChild {
 		list = append(list, newSessionTool())
 	}
+	// 上下文编辑：让模型自己收拾上下文（删消息 / 修剪工具输出 / 检索归档）。
+	//
+	// 只在宿主提供了 ContextHost 时注册（见 Options.ContextEditing）：
+	// 没有宿主就注册等于让模型看到一堆用不了的接口。
+	if opts.ContextEditing {
+		list = append(list, contextListTool(), pruneToolOutputTool(),
+			deleteMessagesTool(), searchArchiveTool())
+	}
 	if opts.WebFetch {
 		list = append(list, webFetchTool())
 	}
@@ -795,12 +885,27 @@ func BuiltinWith(opts Options) []*ToolDef {
 		list = append(list, webSearchTool(opts.Searcher, opts.WebFetch))
 	}
 	if opts.AllowShell {
-		list = append(list, bashTool())
-		if isWindows() {
-			list = append(list, pwshTool())
-		}
+		list = append(list, shellTools(opts.AllowShell, true)...)
 	}
 	return list
+}
+
+// shellTools 是"最小工具表"（Options.Minimal）：只有执行命令这一条路。
+//
+// 与 BuiltinWith 尾部的注册逻辑共用，避免两处各写一遍平台判断 ——
+// 差别只在**有没有别的工具**，不在 shell 工具本身。
+//
+// **只有一个 bash**（Windows 上也一样）：有 Git Bash 就跑 Git Bash，
+// 没有则退回 cmd.exe，解释器差异由 tools 层吸收，不暴露成第二个工具名。
+// shellTools 构造 shell 工具（bash）；dedicated 表示**同时还有**文件/搜索工具。
+//
+// 这个布尔量直接决定 bash 的 Guidance：最小工具表下只有 shell，指导里就不能
+// 说"优先用 read/grep"（模型没有那些工具，会被引向"未知工具"）。
+func shellTools(allowShell, dedicated bool) []*ToolDef {
+	if !allowShell {
+		return nil
+	}
+	return []*ToolDef{bashToolWithGuide(dedicated)}
 }
 
 // Find 按名查找工具。

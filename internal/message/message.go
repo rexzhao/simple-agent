@@ -34,6 +34,12 @@ type Metadata map[string]any
 // 图表、截图、调试输出、系统提示条……
 const MetadataDisplayOnly = "display_only"
 
+// MetadataStatus 标记"这条消息是框架写入的上下文计量行"。
+//
+// 它**会发给模型**（那是它的用途），只是给渲染层一个信号：要显示成弱化的
+// 系统行，而不是用户发言。内容本身以 `[status]` 开头，重放/外部工具也能认。
+const MetadataStatus = "status"
+
 // DisplayOnly 报告这条消息是否只用于展示（不进模型上下文）。
 func (m Message) DisplayOnly() bool {
 	if m.Metadata == nil {
@@ -431,4 +437,34 @@ func UnmarshalStrict(data []byte) (Message, error) {
 		return Message{}, err
 	}
 	return m, nil
+}
+
+// MetadataDeleted 标记"这条消息已被模型从上下文中删除"。
+//
+// 与 display_only 的区别要想清楚（两者都让 HistoryForRequest 跳过，但语义不同）：
+//
+//	display_only  从来就没打算给模型看（例如展示给用户的图）
+//	deleted       本来在上下文里，后来被模型删掉了（原文已进归档）
+//
+// 分开记录是为了：界面上能显示"这里删过一条"（可选），重放时也能区分
+// "这条一直不在"与"这条被删了"。删除不 physically 摘掉条目，因为日志不可变、
+// 展示端按消息 id 缓存——打标记比删条目对重放更友好。
+const MetadataDeleted = "deleted"
+
+// DeletedFromContext 报告这条消息是否已被模型删除。
+func (m Message) DeletedFromContext() bool { return m.Metadata.flag(MetadataDeleted) }
+
+// StatusOnly 报告这条消息是不是框架写的计量行（[status]）。
+//
+// 计量行对模型有用，但它在"可编辑上下文"的清单里不该出现：
+// 它不是模型能删的东西（删了下一轮又会写一条），列出来只会占地方。
+func (m Message) StatusOnly() bool { return m.Metadata.flag(MetadataStatus) }
+
+// flag 读一个布尔标记（nil map 与类型不符都算 false）。
+func (m Metadata) flag(key string) bool {
+	if m == nil {
+		return false
+	}
+	value, ok := m[key].(bool)
+	return ok && value
 }

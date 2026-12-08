@@ -27,6 +27,12 @@ const (
 	itemProcess = timeline.KindProcess
 	// itemRoundFooter 是回合结束行（dsh 的「Completed in 22s ⌄」）。
 	itemRoundFooter = timeline.KindRoundFooter
+	// itemStatus 是框架写入的上下文计量行。
+	//
+	// **默认不渲染**：它是给模型看的（告诉它还剩多少预算），用户自己的状态条
+	// 已经显示了同样的信息，列表里再来一条只是噪声。
+	// 想看到的话把 showStatusLine 打开（见 App.renderChatItem）。
+	itemStatus = timeline.KindStatus
 )
 
 // chatItem 是会话列表里的一行（timeline.Item 的别名，字段不必重复搬）。

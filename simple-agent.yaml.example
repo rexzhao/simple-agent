@@ -17,19 +17,16 @@
 
 # 追加在默认系统提示之后的内容。
 # system_prompt: "回答尽量简短，先给结论。"
-
-# 权限档位（界面输入卡左下角的「完全权限 / 工作区内修改」）。
+# 权限档位：**已取消**。
 #
-# allow_shell 是**唯一**的权限开关，两档的含义：
-#   · false（默认，工作区内修改）：不注册 bash/pwsh；read/write/edit/glob/grep 等
-#     路径工具限制在工作区内，绝对路径与 `..` 逃逸一律拒绝（还会校验符号链接/junction）。
-#   · true（完全权限）：注册 bash/pwsh；路径工具**不再限制工作目录**，绝对路径与
-#     `..` 都接受，`working_directory` 可以切到任意目录。
-#     理由：能跑任意命令的会话本来就能访问任何文件，再把文件工具关在工作区里只是
-#     让模型绕路走 shell。
+# 早先 allow_shell 是唯一的权限开关，两档分别是"工作区内修改"（不注册 bash、
+# 路径工具限制在工作区内）与"完全权限"（注册 bash、路径不限）。
 #
-# 也能用 --allow-shell 或 SIMPLE_AGENT_ALLOW_SHELL=1 打开。
-allow_shell: false
+# 现在工具表已精简到只有 bash（见下面的 minimal_tools），那两个档位失去意义：
+# 关掉就一个工具都没有。所以 bash **始终可用**，路径也不限工作区。
+#
+# 旧配置里留着 allow_shell: true/false 会被接受但忽略；命令行
+# --allow-shell / --no-shell 同样被吃掉了（不会报"未知参数"而启动失败）。
 
 # 关闭 web_fetch（联网抓取网页正文并转成 markdown 交给模型）。
 #
@@ -55,6 +52,29 @@ allow_shell: false
 # 一次用户输入内最多几轮工具调用（0 表示不限）。防止模型无限调用工具。
 max_tool_rounds: 12
 
+# 只给模型 **shell 一个工具**（默认关闭 = 完整工具表）。
+#
+# 参照 FreeHand（github.com/microsoft/FreeHand）的取舍：工具越多，系统提示
+# 与 schema 越长，模型在"该用哪个工具"上的开销也越大；能力强的模型用一个
+# shell 就能组合出读写、检索、跑测试。其它工具的代码**都还在**，
+# 把这项改回 false 就整套回来（不需要改代码、不需要重装）。
+#
+# 与 allow_shell 无关（那个开关已取消）：bash 恒可用，Minimal 恒生效。
+#
+# 打开后模型看到的就是一个 bash：
+#   · Windows 上优先用 **Git Bash**（POSIX 语法：管道、$(...)、grep/sed/find 都能用），
+#     找不到 Git Bash 才退回 cmd.exe；pwsh 工具不再提供。
+#     可用 SIMPLE_AGENT_GIT_BASH 显式指定 bash.exe 路径。
+#   · 超长输出（> 40KB）按"头 + 尾"截断进上下文，完整内容写到
+#     <会话数据目录>/tool-output/out-*.log，并把路径告诉模型。
+minimal_tools: false
+
+# 每轮请求末尾给模型一行用量（上下文大小、累计 token、缓存命中率、耗时）。
+#
+# 默认开启。理由：模型看不见用量时容易一路堆输出、把上下文塞满；给一行数字，
+# 它更容易在该收敛时收敛。这一行**只加进请求**，不写进会话历史（不会越滚越长）。
+# status_line: true
+
 # 工具的工作区根目录。默认是启动时的当前目录；所有路径都不能逃出这里。
 # workspace: F:/work/my-project
 
@@ -79,6 +99,15 @@ providers:
   #       reasoning_efforts: [off, low, medium, high]
   #       reasoning_effort: medium     # 其余键原样进请求体
   #       vision: true                 # 支持图片输入（不写 = 不支持，禁止发图）
+  #       # 价格（**美元/百万 token**，与 pi / models.dev 的口径一致）。
+  #       # 写了它，状态条会显示累计花费，给模型的计量行里也会带 `$x.xx`；
+  #       # **不写就整段不显示** —— 编一个价格比不显示更糟。
+  #       # 下面的数字取自 pi 的 catalog（packages/ai/catalog/providers/deepseek.ts）。
+  #       cost:
+  #         input: 0.3        # $/百万 输入 token
+  #         output: 1.2       # $/百万 输出 token
+  #         cache_read: 0.006 # 命中缓存的输入单价（省下来的就是这部分）
+  #         cache_write: 0    # 写入缓存单价（Anthropic 独有；OpenAI 自动缓存恒 0）
   #     - id: glm-5.3
   #       label: GLM-5.3
   #       context_window: 200K

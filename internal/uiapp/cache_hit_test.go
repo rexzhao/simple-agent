@@ -19,7 +19,7 @@ func TestCacheHitBasisPoints(t *testing.T) {
 	}{
 		{
 			name:  "OpenAI：80%",
-			usage: driver.Usage{InputTokens: 1000, CacheReadTokens: 800},
+			usage: driver.Usage{InputTokens: 1000, CacheReadTokens: 800, InclusiveInput: true},
 			want:  8000,
 		},
 		{
@@ -29,8 +29,8 @@ func TestCacheHitBasisPoints(t *testing.T) {
 			want: 8181,
 		},
 		{
-			name: "真机数据：685312/685801 = 99.9287%",
-			usage: driver.Usage{InputTokens: 685801, CacheReadTokens: 685312},
+			name:  "真机数据：685312/685801 = 99.9287%",
+			usage: driver.Usage{InputTokens: 685801, CacheReadTokens: 685312, InclusiveInput: true},
 			// 685312*10000/685801 = 9992.87 → 9992（99.92%）
 			want: 9992,
 		},
@@ -51,8 +51,24 @@ func TestCacheHitBasisPoints(t *testing.T) {
 		},
 		{
 			name:  "半数",
-			usage: driver.Usage{InputTokens: 1000, CacheReadTokens: 500},
+			usage: driver.Usage{InputTokens: 1000, CacheReadTokens: 500, InclusiveInput: true},
 			want:  5000,
+		},
+		{
+			// Anthropic 那些"整段命中、cache_creation 恰好为 0"的请求：
+			// 以前靠 CacheWriteTokens>0 猜协议，这一轮就会退回 OpenAI 公式，
+			// 命中数被当成包在 input 里 → 显示成 99.99%（远高于真实值）。
+			name:  "Anthropic 无 cache_creation 也要按三者相加",
+			usage: driver.Usage{InputTokens: 98_000, CacheReadTokens: 1_900_000},
+			// 1900000/(1900000+0+98000) = 95.096% → 9509
+			want: 9509,
+		},
+		{
+			// 老日志重放：InclusiveInput 没落盘（零值），但数字自洽可以反推：
+			// input < read 只可能是 Anthropic 口径。
+			name:  "重放的老日志：input < read 判为 Anthropic 口径",
+			usage: driver.Usage{InputTokens: 120, CacheReadTokens: 900, CacheWriteTokens: 80},
+			want:  8181,
 		},
 	}
 

@@ -111,12 +111,19 @@ type ViewState struct {
 	// 旧执行端不下发这个字段 → 零值 → 展示端按 0/0 处理（不显示命中率），
 	// 与"旧日志没有累计基线"是同一套降级策略。
 	TotalUsage UsageView           `json:"total_usage,omitzero"`
-	Counts     CountsView          `json:"counts"`
-	Selection  providers.Selection `json:"selection"`
-	Effort     string              `json:"effort"`
-	Vision     bool                `json:"vision"`
-	Window     int                 `json:"window"`
-	Tokens     int                 `json:"tokens"`
+	// TotalCostUSD / CostConfigured 是会话累计花费（美元）与"是否配了价格"。
+	//
+	// 分成两个字段是必须的：0 元与"没配价格"是两件事 —— 前者可以显示 $0.00，
+	// 后者必须整段隐藏（编出来的花费比不显示更糟）。
+	// 旧执行端不下发 → CostConfigured=false → 展示端不显示花费。
+	TotalCostUSD   float64 `json:"total_cost_usd,omitzero"`
+	CostConfigured bool    `json:"cost_configured,omitzero"`
+	Counts         CountsView          `json:"counts"`
+	Selection      providers.Selection `json:"selection"`
+	Effort         string              `json:"effort"`
+	Vision         bool                `json:"vision"`
+	Window         int                 `json:"window"`
+	Tokens         int                 `json:"tokens"`
 	Compacting bool                `json:"compacting"`
 	// Inflight 是正在流式输出的消息的完整 parts（中途连上时补内容用）。
 	Inflight []InflightView `json:"inflight,omitempty"`
@@ -233,6 +240,11 @@ func (l *Local) Snapshot(sessionID string) (ViewState, bool) {
 		Window:     session.EffectiveContextWindow(),
 		Tokens:     session.TokensInUse(),
 		Compacting: session.Compacting(),
+	}
+	// 花费：配了价格才下发（没配 → CostConfigured=false → 展示端不显示）。
+	if cost, configured := session.TotalCostUSD(); configured {
+		view.TotalCostUSD = cost
+		view.CostConfigured = true
 	}
 	for _, todo := range session.Todos() {
 		view.Todos = append(view.Todos, TodoView{Content: todo.Content, Status: todo.Status})

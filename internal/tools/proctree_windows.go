@@ -23,6 +23,12 @@ const createNoWindow = 0x08000000
 // （golang/go#17149）。结果是 `echo "a b"` 变成 `echo \"a b\"`，输出里带反斜杠。
 // 这会让带空格的路径、`git commit -m "msg"` 这类最常见用法全部出错。
 // 所以直接给完整命令行（SysProcAttr.CmdLine），绕开 Go 的拼参数逻辑。
+//
+// Windows 下的 bash 走 **Git Bash**（见 gitBashShell），拿不到才退回 cmd.exe。
+// 为什么优先 Git Bash：模型写出来的命令几乎都是 POSIX 语法（`grep`、`sed`、
+// `find -name`、`$(...)`、管道），用同一个 shell 后 Windows 与 Linux 的行为
+// 一致，模型不必为平台猜一套方言；而 cmd.exe 的方言（`dir`、`for /L`）恰恰
+// 是模型最容易写错的地方。Git Bash 随 Git for Windows 一起装，开发机通常有。
 func newShellCmd(ctx context.Context, kind shellKind, command string) *exec.Cmd {
 	attr := &syscall.SysProcAttr{
 		HideWindow:    true,
@@ -30,13 +36,25 @@ func newShellCmd(ctx context.Context, kind shellKind, command string) *exec.Cmd 
 	}
 
 	var cmd *exec.Cmd
-	if kind == shellPwsh {
+	switch {
+	case kind == shellPwsh:
+		// 仅作兼容保留：工具表已不再注册 pwsh（Windows 上 bash 也走 Git Bash）。
 		cmd = exec.CommandContext(ctx, "powershell")
 		// -EncodedCommand 传 UTF-16LE base64：绕开所有引号与转义问题。
 		// 同时把控制台输出编码强制成 UTF-8，否则中文输出是 GBK 字节。
 		script := "[Console]::OutputEncoding = [Text.Encoding]::UTF8; " + command
 		attr.CmdLine = "powershell -NoProfile -NonInteractive -EncodedCommand " + encodePowerShell(script)
-	} else {
+	case gitBashShell() != "":
+		bash := gitBashShell()
+		cmd = exec.CommandContext(ctx, bash)
+		// 与 POSIX 下的 `sh -c` 对齐，用 `-lc`：登录 shell 会把 Git Bash 自己的
+		// PATH（/usr/bin、/mingw64/bin）带上，`grep`/`tar`/`ssh` 才找得到。
+		//
+		// 命令原样拼进 CmdLine（不经 Go 的转义）：Git Bash 的引号规则是 POSIX
+		// 那套，Go 按 Windows 规则转义反而会破坏它。这里只把整条命令当作一个
+		// 参数包起来（见 quoteWindowsArg）。
+		attr.CmdLine = quoteWindowsArg(bash) + " -lc " + quoteWindowsArg(command)
+	default:
 		cmd = exec.CommandContext(ctx, "cmd")
 		// /S 让 cmd 只剥掉最外层的一对引号，内部引号原样保留。
 		//

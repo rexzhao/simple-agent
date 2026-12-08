@@ -1,6 +1,7 @@
 package driver_test
 
 import (
+	"strings"
 	"testing"
 
 	"simple-agent/internal/conversation"
@@ -9,6 +10,17 @@ import (
 	"simple-agent/internal/store"
 	"simple-agent/internal/tools"
 )
+
+// noticesOf 取出会话里的本地通知文本（测试辅助）。
+func noticesOf(conv *conversation.Conversation) []string {
+	var out []string
+	for _, entry := range conv.Entries() {
+		if entry.Notice != nil {
+			out = append(out, entry.Notice.Text)
+		}
+	}
+	return out
+}
 
 // 崩溃在工具执行中：message.output 已落盘（含 tool_use），但没有 tool.result。
 //
@@ -95,6 +107,30 @@ func TestCrashDuringStreamingMarksOpenTurn(t *testing.T) {
 	}
 	if outputs != 0 {
 		t.Fatalf("流式崩溃不该产生 message.output，实际 %d", outputs)
+	}
+
+	// 模型必须被告知"上一轮没走完"：否则它会把半截输出当成正常结论接着做。
+	// 这条说明以 [harness] 开头（参照 FreeHand），且**只出现在会话提示里**，
+	// 不是一条伪造的用户消息。
+	notices := noticesOf(replayed.Conversation)
+	if len(notices) == 0 {
+		t.Fatal("中断的回合应留下一条 [harness] 说明")
+	}
+	found := false
+	for _, notice := range notices {
+		if strings.Contains(notice, "[harness]") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("说明应带 [harness] 前缀：%#v", notices)
+	}
+	for _, msg := range replayed.Conversation.History() {
+		for _, part := range msg.Parts {
+			if text, ok := part.AsText(); ok && strings.Contains(text, "[harness]") {
+				t.Fatalf("不能把框架说明伪装成用户消息：%q", text)
+			}
+		}
 	}
 }
 

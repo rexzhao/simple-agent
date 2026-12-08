@@ -512,8 +512,10 @@ func TestReplayCrashDuringToolsRepairsPairing(t *testing.T) {
 			if data["is_error"] != true {
 				t.Fatalf("补的结果应标记为错误：%#v", data)
 			}
-			if !strings.Contains(data["output"].(string), "已中断") {
-				t.Fatalf("结果文本应说明已中断：%v", data["output"])
+			// 文案带 [harness] 前缀：模型据此知道"这是框架在说话"，
+			// 而不是工具自己返回的结论（参照 FreeHand 的约定）。
+			if !strings.Contains(data["output"].(string), "[harness]") {
+				t.Fatalf("结果文本应说明是框架补记的（[harness] 前缀）：%v", data["output"])
 			}
 		}
 	}

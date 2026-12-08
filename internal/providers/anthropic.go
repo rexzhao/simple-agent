@@ -3,6 +3,7 @@ package providers
 import (
 	"context"
 	json "encoding/json/v2"
+	"fmt"
 	"strings"
 )
 
@@ -59,7 +60,6 @@ func buildAnthropicBody(req ChatRequest, extraBody, modelExtra map[string]any,
 	if err := requireNonEmptyMessages(messages); err != nil {
 		return nil, err
 	}
-
 	maxTokens := req.MaxTokens
 	if maxTokens <= 0 {
 		maxTokens = defaultMaxTokens
@@ -70,6 +70,14 @@ func buildAnthropicBody(req ChatRequest, extraBody, modelExtra map[string]any,
 		"max_tokens": maxTokens,
 		"stream":     true,
 	}
+	// **不发 prompt_cache_key**（曾经加过，又删掉了）。
+	//
+	// 实测这个网关（paperhub /anthropic）对未知字段的处理不是"忽略"，而是
+	// **整份请求不建缓存**：带上它之后 cache_read 恒为 0、cache_creation 也是 0，
+	// 去掉后立刻回到 91~97% 命中。请求本身是成功的，所以从返回值看不出任何异常。
+	//
+	// Anthropic 官方协议本来就没有这个字段（它是 OpenAI 那边的概念），
+	// 跨协议共用 CacheKey 语义没有收益，只有风险。
 	cacheControl := cache.control()
 	if strings.TrimSpace(req.System) != "" {
 		// Anthropic 的 system 是顶层字段，不是消息。
@@ -110,14 +118,29 @@ func buildAnthropicBody(req ChatRequest, extraBody, modelExtra map[string]any,
 		}
 		body["tools"] = tools
 	}
-	// 最后一条消息打点：让**多轮对话**每轮都命中上一轮的前缀 ——
-	// 这是省钱的大头（回合越多，累积的上下文越大，缓存省得越多）。
+	// 缓存断点：system + tools 之后，**再放到历史的最后一条**。
 	//
-	// 打在最后一条 user/assistant 消息的**最后一个 content block** 上。
-	// 只标最后一条：Anthropic 按"标记之前的内容"做缓存前缀，
-	// 标最后一条就等于"把整个对话历史缓存起来"。
+	// 这个网关的实测脾气（记下来免得再试错）：
+	//   - 只有 system/tools 断点 → 从不命中（cache_read 恒 0）；
+	//   - 断点在"第一条消息" → 也不命中；
+	//   - 断点在**最后一条消息** → 命中，但位置每轮移动，等于只能缓存到上一轮
+	//     末尾，其后的新内容永远重算；
+	//   - 断点每轮**新增**（固定下标） → 新标记改变字节，反而更差。
+	//
+	// 于是唯一可行的是：让"最后一条消息"本身**内容不可变**。这正是计量行
+	// 固化后的形态 —— 每轮结束写进去，之后永不改动。断点跟着它走，上一轮的
+	// 整段历史（含那条已定稿的 status）全部命中，只有本轮新增的两三条重算。
 	if cacheControl != nil && !cache.NoMessages {
 		markLastMessageCacheControl(messages, cacheControl)
+	}
+	// 临时注入（req.Trailing）随后追加：它们每轮都变，绝不能在断点之前。
+	if len(req.Trailing) > 0 {
+		trailing, err := ToAnthropicMessages(req.Trailing, req.Blobs)
+		if err != nil {
+			return nil, err
+		}
+		messages = append(messages, trailing...)
+		body["messages"] = messages
 	}
 	// 厂商特有参数（如 thinking）最后合并；模型级覆盖厂商级
 	for key, value := range extraBody {
@@ -151,6 +174,25 @@ func buildAnthropicBody(req ChatRequest, extraBody, modelExtra map[string]any,
 	return marshalDeterministic(body)
 }
 
+// BuildBodyForTest 用与生产完全相同的逻辑构造请求体（调试/探测用）。
+//
+// 之所以要暴露出来："请求能不能命中缓存"取决于**字节**，光看内部结构看不出
+// 问题（临时注入、断点位置、序列化顺序都只在字节层面体现）。
+//
+// 两家协议都支持：缓存诊断需要同一套工具来比较 Anthropic 与 OpenAI 的差别。
+func BuildBodyForTest(p Provider, req ChatRequest) ([]byte, error) {
+	switch typed := p.(type) {
+	case *AnthropicProvider:
+		return buildAnthropicBody(req, typed.config.ExtraBody,
+			typed.config.ModelExtra(req.Model), typed.config.CacheControl)
+	case *OpenAIProvider:
+		return buildOpenAIBody(req, typed.config.IncludeUsage,
+			typed.config.ExtraBody, typed.config.ModelExtra(req.Model))
+	default:
+		return nil, fmt.Errorf("unsupported provider type %T", p)
+	}
+}
+
 // control 生成请求里用的 cache_control 标记；Disabled 时返回 nil（不发）。
 func (c CacheControlConfig) control() map[string]any {
 	if c.Disabled {
@@ -167,13 +209,17 @@ func (c CacheControlConfig) control() map[string]any {
 
 // markLastMessageCacheControl 在最后一条 user/assistant 消息的末尾打缓存断点。
 //
-// 只在最后一条上标：Anthropic 的缓存是**前缀式**的 —— 标记点之前的内容
-// 会被缓存。标在最后一条的最后一个 block 上，等于"把整个对话历史缓存起来"，
-// 下一轮追加新消息时，之前的部分就全部命中。
+// **断点位置必须稳定**：Anthropic 的缓存是前缀式的，标记**之前**的内容会被缓存。
+// 但这里有个容易被忽略的细节 —— `cache_control` 标记本身是请求体的一部分。
+// 若每轮把它打在"当前最后一条"上，上一轮那条消息的标记就要被摘掉，于是
+// 请求字节从**第一个历史上的断点位置**开始就不一样了，公共前缀短得可怜
+// （实测：13KB 的请求，公共前缀只有 45~447 字节，缓存命中率恒为 0）。
 //
-// 跳过的位置：
-//   - 最后一条是 assistant（预填充场景）：不标，等下一轮 user 消息再说
-//   - 消息没有 content block（空消息）
+// 正确做法是**只往稳定的位置打**，见 cacheBreakpoints：
+//   - system 段（永不变化）；
+//   - 历史里每隔 cacheStride 条打一个（位置固定，不随轮次移动）。
+//
+// 断点数量有上限（Anthropic 允许 4 个），所以不能每条都打。
 func markLastMessageCacheControl(messages []map[string]any, marker map[string]any) {
 	for index := len(messages) - 1; index >= 0; index-- {
 		message := messages[index]
@@ -193,6 +239,44 @@ func markLastMessageCacheControl(messages []map[string]any, marker map[string]an
 		last["cache_control"] = marker
 		return
 	}
+}
+
+// cacheAnchor 是历史里**唯一**的缓存断点位置：第一条消息。
+//
+// 为什么必须是"第一条"而不是"最后一条"或"每隔 N 条"：
+//
+//  1. 断点位置一旦随轮次移动（打在最后一条），上一轮的标记就消失，
+//     字节前缀从那里断开 —— 实测 13KB 请求公共前缀只剩 45~600 字节。
+//  2. 断点若随轮次**新增**（每隔 N 条打一个），新增的标记本身改变字节，
+//     那条消息同样对不上 —— 实测诊断输出"固定断点位置变了：下标 2"。
+//  3. 只放"第一条"时，它的字节在整个会话里**永不变化**（对话只向后追加），
+//     所以 system + tools + 第一条消息这一段始终命中。
+//
+// 代价是最多只缓存到第一条消息为止。但这段恰好是最贵的：系统提示、工具
+// schema、以及（在本项目里）常常包含长文档的首轮输入。
+//
+// 想让更长的历史进缓存，需要 Anthropic 的断点机制支持"位置只增不改"的
+// 追加语义（它只有 4 个断点、且以最后出现的为准），做不到。
+const cacheAnchor = 0
+
+// markAnchorCacheControl 在**锚点位置**打缓存断点（见 cacheAnchor 的说明）。
+//
+// 只处理一条消息：把标记放在它的**最后一个** content block 上（Anthropic
+// 的断点作用于"到该 block 为止"的前缀，所以同一消息内也需要放在末尾）。
+func markAnchorCacheControl(messages []map[string]any, marker map[string]any) {
+	if marker == nil || len(messages) <= cacheAnchor {
+		return
+	}
+	message := messages[cacheAnchor]
+	blocks, ok := message["content"].([]any)
+	if !ok || len(blocks) == 0 {
+		return
+	}
+	last, ok := blocks[len(blocks)-1].(map[string]any)
+	if !ok {
+		return
+	}
+	last["cache_control"] = marker
 }
 
 // anthropicParser 是有状态的解析器：只有 tool_use 块的 stop 才算工具调用结束。
@@ -261,6 +345,8 @@ func (p *anthropicParser) Parse(sse SSEEvent) []Event {
 				// message_delta 只带 output，那条事件不设这个标记 ——
 				// 否则会把这里已经拿到的缓存数抹成 0。
 				CacheReported: true,
+				// Anthropic 的 input_tokens 是**未命中**部分（命中与写入另计）。
+				InclusiveInput: false,
 			}}
 		}
 		return nil

@@ -25,8 +25,8 @@ func TestDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("缺配置文件不应报错：%v", err)
 	}
-	if cfg.AllowShell {
-		t.Fatal("命令执行默认应关闭")
+	if !cfg.AllowShell {
+		t.Fatal("bash 应始终可用（allow_shell 已取消，恒为 true）")
 	}
 	if cfg.MaxToolRounds != 12 {
 		t.Fatalf("工具轮数默认应为 12，实际 %d", cfg.MaxToolRounds)
@@ -65,9 +65,7 @@ models = ["m1", "m2"]
 }
 
 func TestEnvAndArgsOverrideFile(t *testing.T) {
-	path := writeConfig(t, "allow_shell = true\nmax_tool_rounds = 5\n")
-	// 只用 SIMPLE_AGENT_ALLOW_SHELL 一种说法（Rust 阶段收敛过：两个变量会打架）
-	t.Setenv("SIMPLE_AGENT_ALLOW_SHELL", "0")
+	path := writeConfig(t, "max_tool_rounds = 5\n")
 	t.Setenv("SIMPLE_AGENT_MAX_TOOL_ROUNDS", "2")
 	t.Setenv("SIMPLE_AGENT_DATA", "/tmp/data")
 
@@ -75,8 +73,10 @@ func TestEnvAndArgsOverrideFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.AllowShell {
-		t.Fatal("SIMPLE_AGENT_ALLOW_SHELL=0 应关闭命令执行")
+	// allow_shell 已取消：即使设 SIMPLE_AGENT_ALLOW_SHELL=0 也恒为 true，
+	// 那条兼容性由 compat_test.go 的 TestLegacyAllowShellDoesNotBlockStartup 守。
+	if !cfg.AllowShell {
+		t.Fatal("bash 应始终可用")
 	}
 	if cfg.MaxToolRounds != 2 {
 		t.Fatalf("环境变量应覆盖文件：%d", cfg.MaxToolRounds)
@@ -89,18 +89,19 @@ func TestEnvAndArgsOverrideFile(t *testing.T) {
 	}
 }
 
-// 无法识别的布尔值按关闭处理（安全默认），并给出警告。
-func TestUnrecognizedBoolWarns(t *testing.T) {
+// 无法识别的布尔值不再影响 AllowShell（该开关已取消），但**不能报错**。
+//
+// 老脚本里写错一个值不该让进程起不来；提示保留，行为恒定。
+func TestUnrecognizedBoolDoesNotBlockStartup(t *testing.T) {
 	t.Setenv("SIMPLE_AGENT_ALLOW_SHELL", "yess")
 	cfg, err := config.Load(filepath.Join(t.TempDir(), "x.toml"), nil)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("拼错的值不该导致启动失败：%v", err)
 	}
-	if cfg.AllowShell {
-		t.Fatal("无法识别的值应按关闭处理")
+	if !cfg.AllowShell {
+		t.Fatal("无论环境变量写什么，bash 都该可用")
 	}
 }
-
 // "12abc" 不能被悄悄解析成 12。
 func TestInvalidMaxToolRoundsIgnored(t *testing.T) {
 	t.Setenv("SIMPLE_AGENT_MAX_TOOL_ROUNDS", "12abc")
@@ -113,13 +114,19 @@ func TestInvalidMaxToolRoundsIgnored(t *testing.T) {
 	}
 }
 
-func TestAllowShellFlag(t *testing.T) {
-	cfg, err := config.Load(filepath.Join(t.TempDir(), "x.toml"), []string{"--allow-shell"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !cfg.AllowShell {
-		t.Fatal("--allow-shell 应生效")
+// --allow-shell / --no-shell 现在**仍被接受但不再影响行为**。
+//
+// 这是兼容性要求：老启动脚本还在传这个 flag，若删掉解析会掉进"未知参数"
+// 分支直接报错 —— 那会让用户升级后启动失败。
+func TestShellFlagsAreAcceptedButInert(t *testing.T) {
+	for _, flag := range []string{"--allow-shell", "--no-shell"} {
+		cfg, err := config.Load(filepath.Join(t.TempDir(), "x.toml"), []string{flag})
+		if err != nil {
+			t.Fatalf("%s 应被接受（老脚本还在用），实际报错：%v", flag, err)
+		}
+		if !cfg.AllowShell {
+			t.Fatalf("%s 不该再改变 AllowShell（bash 恒可用）：%v", flag, cfg.AllowShell)
+		}
 	}
 }
 
@@ -160,7 +167,7 @@ func TestHelpAndUnknownArgs(t *testing.T) {
 	if _, err := config.Load(filepath.Join(t.TempDir(), "x.toml"), []string{"--help"}); err != config.ErrHelp {
 		t.Fatalf("--help 应返回 ErrHelp，实际 %v", err)
 	}
-	if !strings.Contains(config.Help(), "--allow-shell") {
+	if !strings.Contains(config.Help(), "--workspace") {
 		t.Fatal("帮助信息应包含关键选项")
 	}
 	if _, err := config.Load(filepath.Join(t.TempDir(), "x.toml"), []string{"--nope"}); err == nil {

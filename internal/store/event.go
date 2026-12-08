@@ -63,6 +63,13 @@ const (
 	TypeRoundFinished = "round.finished"
 	TypeTurnStarted   = "turn.started"
 	TypeTurnFinished  = "turn.finished"
+	// TypeContextEdit 是"模型主动编辑上下文"（删消息 / 修剪工具输出）。
+	//
+	// 为什么必须落盘：编辑改的是**内存里的历史**，不记日志的话重启就丢失，
+	// 而界面上（以及模型的上下文里）已经少了那些内容 —— 重放必须能重建出
+	// 同样结果。语义是**只追加**：一条编辑一个事件，绝不改写已有事件，
+	// 重放时按 seq 顺序应用即可。
+	TypeContextEdit = "context.edit"
 )
 
 // SessionCreatedData 与 SessionRenamedData 由 catalog 读取（driver 那边也有同名类型，

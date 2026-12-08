@@ -31,6 +31,14 @@ const (
 	KindProcess Kind = "process"
 	// KindRoundFooter 是回合结束行（「已完成，用时 22s」）。
 	KindRoundFooter Kind = "footer"
+	// KindStatus 是框架写入的上下文计量行（`[status] turn 3 · context …`）。
+	//
+	// 它有独立类型（而不是混进 KindContent）是因为三件事都不一样：
+	//   - **不是用户说的话**：不能参与"用户输入历史"（↑ 翻历史不该翻到它）；
+	//   - **不结束回合**：它是回合**结束后**追加的，若按 user 处理会把下一轮
+	//     的回合起点算错（耗时、步骤数都会乱）；
+	//   - 渲染方式由界面决定：可以完全不显示，也可以显示成弱化的系统行。
+	KindStatus Kind = "status"
 )
 
 // Ref 指向某条消息里的一个 part。
@@ -113,14 +121,36 @@ type Item struct {
 //     （模型的每段正式输出都是独立内容，不该被折叠掉）。
 //
 // 于是一个回合可能是「组 → 旁白 → 组 → 回答」的样子。
+// isStatusMessage 判断一条消息是不是框架写入的计量行。
+//
+// 双判据：Metadata 标记（新消息都有）或内容前缀（旧日志里没有 Metadata）。
+// 只认 Metadata 的话，升级前写下的历史认不出来，那些会话的回合边界会一直错。
+func isStatusMessage(msg *message.Message) bool {
+	if msg == nil {
+		return false
+	}
+	if msg.Metadata != nil && msg.Metadata[message.MetadataStatus] == true {
+		return true
+	}
+	for _, part := range msg.Parts {
+		if text, ok := part.AsText(); ok && strings.HasPrefix(strings.TrimSpace(text), "[status]") {
+			return true
+		}
+	}
+	return false
+}
+
 func Build(entries []conversation.Entry, idle, running bool) []Item {
 	var items []Item
 	var turn []*conversation.ChatEntry
+	// partial 是 flushPartialTurn 已画出去、但这一轮还没收尾的消息。
+	var partial []*conversation.ChatEntry
 
 	roundStart := time.Time{}
 	// userStart 是最近一条 user 消息的创建时间：它才是回合起点（耗时从用户发出算起）
 	userStart := time.Time{}
 	flushTurn := func(closed bool) {
+		partial = nil
 		if len(turn) == 0 {
 			return
 		}
@@ -139,6 +169,8 @@ func Build(entries []conversation.Entry, idle, running bool) []Item {
 		items = append(items, roundItems(turn, RoundInfo{
 			Closed: false, StartedAt: roundStart, Running: running,
 		})...)
+		// 记下这一轮的消息：计量行（回合收尾后的信号）要靠它补结束行。
+		partial = append(partial, turn...)
 		turn = nil
 		// roundStart 保留：整个回合仍然从同一条 user 消息起算
 	}
@@ -153,6 +185,29 @@ func Build(entries []conversation.Entry, idle, running bool) []Item {
 		}
 		chat := entry.Message
 		if chat == nil {
+			continue
+		}
+		// 计量行：**不结束回合、不计入用户输入**。
+		//
+		// 它由框架在每轮结束时追加（见 driver.appendStatusMessage），角色是
+		// user 但内容不是用户说的话。按 user 处理会有两个真实问题：
+		//   - flushTurn(true) 会把正在进行的回合强行判成"已结束"，界面闪一下
+		//     「已完成」又重新计时；
+		//   - userStart 被重置，下一轮耗时从计量行起算。
+		//
+		// 但计量行同时是「这一轮已经结束」的信号（driver 在回合收尾后才追加），
+		// 所以还要把它前面那一轮**收尾**：结束行（会话信息 + 复制按钮）挂在
+		// 它上面，没有它，最终输出后面就空着（见 fixTrailingStatusFooter）。
+		if isStatusMessage(chat.Message) {
+			flushPartialTurn()
+			if len(partial) > 0 {
+				items = append(items, trailingFooter(partial, roundStart, running)...)
+				partial = nil
+				roundStart = time.Time{}
+				userStart = time.Time{}
+			}
+			items = append(items, Item{Kind: KindStatus, Key: entry.ID(),
+				Refs: []Ref{{Chat: chat, Index: 0}}})
 			continue
 		}
 		if chat.Message.Role == message.RoleUser {
@@ -175,7 +230,130 @@ func Build(entries []conversation.Entry, idle, running bool) []Item {
 	}
 	// 最后一个回合：只有会话空闲（且没有正在流式的消息）才算结束
 	flushTurn(idle)
-	return items
+	return fixTrailingStatusFooter(items, idle)
+}
+
+// trailingFooter 生成"这一轮已经收尾"的结束行（收尾的判定在调用方）。
+//
+// live 表示这一轮其实还在跑（会话没有空闲过）：那时仍给出结束行，但标记 Live，
+// 界面会画成「● 运行中 + 实时数据」而不是「已完成 + 总计」。
+func trailingFooter(turn []*conversation.ChatEntry, startedAt time.Time, running bool) []Item {
+	if len(turn) == 0 {
+		return nil
+	}
+	tail := turn[len(turn)-1]
+	if tail == nil || tail.Message == nil {
+		return nil
+	}
+	return []Item{{
+		Kind:        KindRoundFooter,
+		Key:         tail.Message.MessageID + "#footer",
+		Refs:        []Ref{{Chat: tail}},
+		TurnStart:   startedAt,
+		TurnEntries: turn,
+		Usage:       turnUsage(turn),
+		Live:        running && tail.Status().IsStreaming(),
+	}}
+}
+
+// fixTrailingStatusFooter 给"紧挨在计量行之前"的那一轮补上回合结束行。
+//
+// 为什么要单独补：计量行走的是 flushPartialTurn（它只冲过程段、不带结束行，
+// 因为计量行出现时会话未必空闲）。可 driver 恰恰是**在回合收尾之后**才追加
+// 计量行，于是最后一轮后面跟着的不是新消息而是计量行 —— 这一轮的过程段画出来了，
+// 回合结束行却永远没生成。
+//
+// 这是真实回归：结束行（「已完成，用时 22s · 12k tokens · 缓存 97%」）同时是
+// **会话信息 + 复制按钮**的宿主（见 uiapp.footerActions），它没了，用户就会说
+// "agent 的最终输出后面没有会话信息和复制按钮了"。
+//
+// 只做**纯新增**（在最末一个过程组之后插一条结束行），不重排、不合并：
+// 时间线前面可能已经有一个半截的过程组，那部分行为保持不变（改动面越小越安全）。
+// 不空闲时（还在跑）也补，但标记 Live —— 只有"已完成"才需要 Closed。
+func fixTrailingStatusFooter(items []Item, idle bool) []Item {
+	// 末尾的连续计量行不算"这一轮"：它们不结束回合。
+	end := len(items)
+	for end > 0 && items[end-1].Kind == KindStatus {
+		end--
+	}
+	if end == 0 || end == len(items) {
+		return items // 末尾没有计量行，与旧行为一致
+	}
+	// 已经收尾过就不再补（避免同一条消息出现两个结束行）。
+	for index := end; index < len(items); index++ {
+		if items[index].Kind == KindRoundFooter {
+			return items
+		}
+	}
+	// 往前找这一轮的过程条目：遇到正文（用户/助手）、结束行、通知就停。
+	// 中间夹着的计量行跳过（一轮结束时可能被追加过不止一条，或与过程交错）。
+	start := end
+	var turn []*conversation.ChatEntry
+	seen := map[string]bool{}
+	for start > 0 {
+		prev := items[start-1]
+		if prev.Kind == KindStatus {
+			start--
+			continue
+		}
+		if prev.Kind != KindProcess && prev.Kind != KindContent {
+			break // 通知 / 结束行：回合边界
+		}
+		if prev.Kind == KindContent && len(prev.Refs) > 0 &&
+			prev.Refs[0].Chat != nil && prev.Refs[0].Chat.Message != nil &&
+			prev.Refs[0].Chat.Message.Role == message.RoleUser {
+			break // 用户发言：本回合从这里开始
+		}
+		start--
+	}
+	if start == end {
+		return items // 计量行前面没有内容，没什么可收尾的
+	}
+	// 收集这一轮引用的 agent 消息（按首次出现顺序去重）。
+	for index := start; index < end; index++ {
+		for _, ref := range items[index].Refs {
+			if ref.Chat == nil || ref.Chat.Message == nil {
+				continue
+			}
+			if ref.Chat.Message.Role == message.RoleUser {
+				continue
+			}
+			if seen[ref.Chat.Message.MessageID] {
+				continue
+			}
+			seen[ref.Chat.Message.MessageID] = true
+			turn = append(turn, ref.Chat)
+		}
+	}
+	if len(turn) == 0 {
+		return items
+	}
+	var startedAt time.Time
+	if len(items[start].Refs) > 0 && items[start].Refs[0].Chat != nil {
+		startedAt = items[start].Refs[0].Chat.CreatedAt
+	}
+	footer := trailingFooter(turn, startedAt, runningOf(items[start]) && !idle)
+	if len(footer) == 0 {
+		return items
+	}
+	fixed := make([]Item, 0, len(items)+1)
+	fixed = append(fixed, items[:end]...)
+	fixed = append(fixed, footer...)
+	fixed = append(fixed, items[end:]...)
+	return fixed
+}
+
+// runningOf 报告该条目当时是否"还在跑"（过程组 Live 就是那个信号）。
+func runningOf(item Item) bool { return item.Live }
+
+// hasRoundFooter 报告条目里是否已经有回合结束行（测试与调用方用）。
+func hasRoundFooter(items []Item) bool {
+	for _, item := range items {
+		if item.Kind == KindRoundFooter {
+			return true
+		}
+	}
+	return false
 }
 
 // RoundInfo 是一个回合的边界信息（回合结束行用）。
@@ -233,17 +411,22 @@ func (u Usage) CacheHitBasisPoints() int {
 	if u.CacheReadTokens <= 0 {
 		return -1
 	}
+	// 判据与 driver.Usage.CacheHitBasisPoints **完全一致**（两处算同一个数，
+	// 界面上不该出现两个命中率）：
+	//
+	//   InputExcludesCache=true  → Anthropic：input 不含缓存，三者相加
+	//   false                    → OpenAI：input 已含命中，**不能**再加 read
+	//
+	// 例外是"数字自相矛盾"：input < read 时 OpenAI 口径不可能成立
+	// （命中的不可能比总输入还多），只能按 Anthropic 口径相加。
+	//
+	// 旧写法在这种情况下取 total = read（"以较大值为准"），分母因此丢掉
+	// 未命中的 input —— 命中率被抬高，且与状态条对不上。
 	var total int
-	if u.InputExcludesCache {
-		// Anthropic：三者相加才是完整输入
+	if u.InputExcludesCache || u.InputTokens < u.CacheReadTokens {
 		total = u.CacheReadTokens + u.CacheWriteTokens + u.InputTokens
 	} else {
-		// OpenAI 兼容：input 已含命中部分。**不能**再加 read。
 		total = u.InputTokens
-		if total < u.CacheReadTokens {
-			// 防御：个别网关的 input 不含缓存，以较大值为准
-			total = u.CacheReadTokens
-		}
 	}
 	if total <= 0 {
 		return -1

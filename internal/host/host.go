@@ -65,8 +65,25 @@ type Config struct {
 	MaxToolRounds int
 	ContextWindow int
 
+	// MinimalTools 只注册 shell 工具（见 tools.Options.Minimal）。
+	//
+	// 与 driver 侧同源：driver 拿它生成给模型的清单，执行端拿它构造执行表，
+	// 两边不一致就会出现"清单里有、调用说未知工具"。
+	MinimalTools bool
+	// ContextEditing 注册上下文编辑工具（删消息 / 修剪工具输出 / 检索归档）。
+	//
+	// 由执行端按"有没有数据目录"决定：没有数据目录就无处归档，
+	// 而"无损"是硬约束 —— 那种情况下宁可不给这些工具。
+	ContextEditing bool
+	// StatusLine 在每次请求末尾追加一行用量（见 driver.Options.StatusLine）。
+	StatusLine bool
+
 	WindowFor    func(providers.Selection) int
 	MaxOutputFor func(providers.Selection) int
+	// CostFor 返回选中模型的价格（美元/百万 token）。
+	//
+	// nil 或返回零值 = 没配价格 → 不显示花费、也不在计量行里注入 cost。
+	CostFor func(providers.Selection) providers.ModelCost
 	EffortFor    func(providers.Selection) string
 	VisionFor    func(providers.Selection) bool
 

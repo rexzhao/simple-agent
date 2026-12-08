@@ -567,8 +567,21 @@ func (s *Session) TotalUsage() driver.Usage {
 	return s.drv.TotalUsage()
 }
 
-func (s *Session) Counts() driver.Counts {
+// TotalCostUSD 返回会话累计花费（美元）；未配置价格时返回 false。
+//
+// 远程展示端同样走下发值（view 里带 total_cost_usd），旧执行端没有该字段
+// → 零值 + false → 界面不显示花费，而不是显示 $0.00。
+func (s *Session) TotalCostUSD() (float64, bool) {
 	if s.view != nil {
+		if !s.view.CostConfigured {
+			return 0, false
+		}
+		return s.view.TotalCostUSD, true
+	}
+	return s.drv.TotalCostUSD()
+}
+
+func (s *Session) Counts() driver.Counts {	if s.view != nil {
 		return driver.Counts{Turns: s.view.Counts.Turns, Steps: s.view.Counts.Steps}
 	}
 	return s.drv.Counts()
@@ -723,6 +736,11 @@ func (s *Session) ensurePersisted(firstText string) {
 	// —— 这样老会话（在 sessions/ 下）也能被正确登记，**不用搬文件**。
 	if err := s.cfg.Catalog.AddSession(s.ID, title, s.Workspace, opened.Dir()); err != nil {
 		s.host.reportError(s.ID, s.cfg.Tr("session.openFail", err.Error()))
+	}
+	// 工具输出的落盘位置：目录此时才存在（持久化之后）。
+	// 之前给的是空串，所以超长输出只截断不落盘——见 tools.ToolContext.StateDir。
+	if s.toolCtx != nil {
+		s.toolCtx.SetStateDir(opened.Dir())
 	}
 }
 

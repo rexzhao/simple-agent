@@ -866,6 +866,17 @@ func (l *Local) openSession(contextID, title string) (*Session, error) {
 	// wow-viewer 的会话压一次就永远变成 simple-agent 的了）。
 	drv.SetWorkspace(workspace)
 	toolCtx := tools.NewToolContext(workspace, l.cfg.AllowShell)
+	// 恢复的会话已经有数据目录：超长工具输出直接落在那儿（见 spillOutput）。
+	toolCtx.SetStateDir(logStore.Dir())
+	// 上下文编辑能力：让模型自己删消息 / 修剪工具输出（原文进归档）。
+	//
+	// 顺序很重要：先告诉 driver 数据目录（归档要写在那里），再取编辑器 ——
+	// ContextEditor() 是单例，第一次调用时就定下归档区位置。
+	// 两边挂同一个对象：driver 侧改历史，工具侧执行调用，归档是同一份。
+	drv.SetStateDir(logStore.Dir())
+	if editor := drv.ContextEditor(); editor != nil {
+		toolCtx.ContextEditor = editor
+	}
 	session := &Session{
 		ID:          contextID,
 		Title:       title,
@@ -955,6 +966,11 @@ func (l *Local) driverOptionsSpec(sel providers.Selection, workspace string, noS
 			AllowShell: l.cfg.AllowShell,
 			WebFetch:   l.cfg.WebFetch,
 			Searcher:   l.cfg.Searcher,
+			// 最小工具表（只留 shell）：与执行端构造工具表时用同一个开关，
+			// 否则会出现"清单里有、调用说未知工具"。
+			Minimal: l.cfg.MinimalTools,
+			// 上下文编辑工具：只有执行端提供了归档能力才注册。
+			ContextEditing: l.cfg.ContextEditing,
 			// 子会话不派生孙会话：工具**不注册**，而不只是"调了会失败"。
 			NoSpawn: noSpawn,
 			Role:    role,
@@ -964,10 +980,18 @@ func (l *Local) driverOptionsSpec(sel providers.Selection, workspace string, noS
 		MaxOutputTokens:    l.maxOutputFor(sel),
 		ReasoningEffort:    l.effortFor(sel),
 		DisableAutoCompact: l.cfg.DisableAutoCompact,
-		Vision:             l.visionFor(sel),
-		Blobs:              l.blobReader(),
-		Workspace:          workspace,
-		Tr:                 l.cfg.Tr,
+		StatusLine:         l.cfg.StatusLine,
+		// 价格：没配就是零值 → 计量行不注入 cost、状态条不显示花费。
+		Cost: l.CostFor(sel),
+
+		// 环境回灌：只在首轮注入（cwd/OS/shell/日期/git 根），不含 skill 内容。
+		Environment: func() string {
+			return tools.EnvironmentLine(workspace, workspace)
+		},
+		Vision:    l.visionFor(sel),
+		Blobs:     l.blobReader(),
+		Workspace: workspace,
+		Tr:        l.cfg.Tr,
 	}
 }
 
@@ -990,6 +1014,14 @@ func (l *Local) maxOutputFor(sel providers.Selection) int {
 		return l.cfg.MaxOutputFor(sel)
 	}
 	return 0
+}
+
+// costFor 返回选中模型的价格（没配 = 零值 = 不显示花费）。
+func (l *Local) CostFor(sel providers.Selection) providers.ModelCost {
+	if l.cfg.CostFor == nil {
+		return providers.ModelCost{}
+	}
+	return l.cfg.CostFor(sel)
 }
 
 func (l *Local) effortFor(sel providers.Selection) string {

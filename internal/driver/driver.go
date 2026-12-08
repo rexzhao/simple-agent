@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -119,6 +120,31 @@ type Options struct {
 	// 由 host 注入：它知道未读通知与"哪些已经通知过"。父子会话**都要挂**——
 	// 父会话也要能被自己的子会话通知。
 	SubagentNotice func() string
+	// StatusLine 在**每次请求的末尾**追加一行用量（上下文大小、累计 token、
+	// 缓存命中、耗时），让模型自己看得见还剩多少预算。
+	//
+	// 参照 FreeHand 的 status_line：模型看不见用量时容易一路堆输出、把上下文
+	// 塞满；给一行数字，它就更容易在该收敛时收敛。与 SubagentNotice 同一条
+	// 通道（**不写 Conversation、不落盘**），因此不会改历史、也不会重复累积。
+	StatusLine bool
+	// Environment 返回**运行环境描述**（cwd、OS、shell、日期、git 根）。
+	//
+	// 只在**首轮**注入（见 buildRequest）：环境信息一次就够，每轮都发纯属浪费。
+	// nil 表示不注入（测试、展示端镜像）。
+	//
+	// 刻意**不含** skill / AGENTS.md 正文：那是项目知识，让模型自己去读；
+	// 环境只陈述"它在什么机器上、在哪个目录里"。
+	Environment func() string
+	// StateDir 是本会话的数据目录（日志与归档所在处）。
+	//
+	// 上下文编辑工具要往这里写归档（见 contextarchive）。空串表示不可用 ——
+	// 此时**不注册**上下文编辑工具（无损是硬约束，没地方归档就不能删东西）。
+	StateDir string
+	// Cost 是当前模型的价格（美元/百万 token）。零值 = 未配置。
+	//
+	// 未配置时：计量行里**不出现** `$x.xx`、状态条也不显示花费 ——
+	// 编一个价格比不显示更糟（用户会照着它做决策）。
+	Cost providers.ModelCost
 }
 
 // Usage 是本轮 token 用量。
@@ -129,6 +155,78 @@ type Usage struct {
 	CacheReadTokens int
 	// CacheWriteTokens 是写入缓存的输入 token（Anthropic 的 cache_creation）。
 	CacheWriteTokens int
+	// InclusiveInput 表示 InputTokens **已经包含**命中缓存的部分。
+	//
+	// 两家协议的口径不同，汇总时必须知道是哪一种：
+	//
+	//	OpenAI     prompt_tokens 含命中部分     → InclusiveInput = true
+	//	Anthropic  input_tokens 是未命中部分    → InclusiveInput = false
+	//
+	// 不能让下游靠"CacheWriteTokens 是否为 0"猜：Anthropic 在"整段命中、没有
+	// 新写入"的那一轮，cache_creation 恰好是 0，猜错就会算出
+	// `total in 74 (cached 2,560)` —— 命中比总数还大。
+	InclusiveInput bool
+}
+
+// CacheHitBasisPoints 返回缓存命中率（万分比，0..9999）。
+//
+// 这是**界面与状态条共用的唯一口径**（uiapp 的回合结束行、状态条，以及
+// 手机的 Timeline 都调它），返回 -1 表示"没有可算的分母"。
+//
+// 两家协议的输入口径不同，必须先分派再选分母：
+//
+//	OpenAI    prompt_tokens **已含**命中部分 → 分母 = InputTokens
+//	Anthropic input_tokens **不含**缓存读写  → 分母 = read + write + input
+//
+// 判据优先用 InclusiveInput，但它**不总是可靠**：
+//   - 老日志重放时这个字段没有落盘（UsageData 里没它），回放出来是零值；
+//   - 混过网关/协议切换的会话，累计值里的口径可能已经不一致。
+//
+// 所以再给一层"以数字自洽为准"的兜底：命中数不可能超过总输入。
+//   - InputTokens < CacheReadTokens → 必然**不是** OpenAI 口径（否则自相矛盾）
+//     → 按 Anthropic 相加；
+//   - 否则按 OpenAI 口径（分母 = input ≥ read，自洽）。
+//
+// 这正是"Anthropic 这一轮 cache_creation 恰好为 0"时最容易踩的坑：
+// 只看 CacheWriteTokens > 0，那一轮就会退回 OpenAI 公式，把命中数当成
+// 包在 input 里，算出离谱的命中率。
+func (u Usage) CacheHitBasisPoints() int {
+	if u.CacheReadTokens <= 0 {
+		return -1
+	}
+	var total int
+	if !u.InclusiveInput || u.InputTokens < u.CacheReadTokens {
+		// Anthropic 口径：三者相加才是完整输入
+		total = u.CacheReadTokens + u.CacheWriteTokens + u.InputTokens
+	} else {
+		total = u.InputTokens
+	}
+	if total <= 0 {
+		return -1
+	}
+	points := u.CacheReadTokens * 10_000 / total
+	// 上限压到 99.99%：本轮新增的提示词必然要重新计算，
+	// 显示 100% 会让人以为"一分钱没花"（与状态条、timeline 同一条规则）。
+	if points > 9_999 {
+		points = 9_999
+	}
+	return points
+}
+
+// UnhitInputTokens 返回"本轮没命中缓存、要重新计算的输入 token 数"。
+//
+// 口径同样按协议分派（见 CacheHitBasisPoints）。UI 拿它算命中率的分母，
+// 不再各自猜字段。
+func (u Usage) UnhitInputTokens() int {
+	if !u.InclusiveInput || u.InputTokens < u.CacheReadTokens {
+		return u.InputTokens + u.CacheWriteTokens
+	}
+	// OpenAI：input 已含命中部分，未命中 = input - 命中
+	unhit := u.InputTokens - u.CacheReadTokens
+	if unhit < 0 {
+		return 0
+	}
+	return unhit
 }
 
 // toolBuffer 累积一个工具调用的流式分片。
@@ -233,6 +331,16 @@ type Driver struct {
 	// 压缩时会写进 compact.snapshot（total_input 等字段），重放直接从快照
 	// 接着算，不必回翻归档日志。
 	totalUsage Usage
+	// totalCostUSD 是**会话累计**花费（美元）。
+	//
+	// 由 totalUsage × 单价算出（不单独累加每次请求的浮点值，避免误差累积）。
+	// 与 totalUsage 一样：压缩时进快照，重放后从快照接续，不会归零。
+	totalCostUSD float64
+	// contextEditor 是上下文编辑器的单例（见 ContextEditor()）。
+	contextEditor     *ContextEditor
+	contextEditorOnce sync.Once
+	// stateDir 是会话数据目录（宿主在日志就位后设置，见 SetStateDir）。
+	stateDir string
 	// autoCompactUsed 表示本轮用户输入已经自动压缩过一次，不再重试。
 	autoCompactUsed bool
 	// overflowRetryArmed 表示"压缩是因为超限触发的，压缩完要自动重试一次"。
@@ -259,6 +367,13 @@ type Driver struct {
 	// 压缩，所以压缩快照里带上当时的累计值当基线（与 kept 一起重建，见 apply).
 	turns int
 	steps int
+	// roundStepsAtStart / roundUsageAtStart 是**本轮开始时**的计数与累计用量快照。
+	//
+	// 用来算"这一轮平均每步净重算了多少 token"（见 StatusLineText）。
+	// 为什么按轮而不是按步：模型只能在这一轮结束后看到数字，按轮给出平均
+	// 成本才让它记得住"上一个任务花了多少步、每步多贵"。
+	roundStepsAtStart int
+	roundUsageAtStart Usage
 
 	// roundSeq 是已经分配过的 Round 总数（= 最后一个 roundId）。
 	//
@@ -482,12 +597,16 @@ func (d *Driver) Usage() Usage {
 func (d *Driver) TotalUsage() Usage { return d.totalUsage }
 
 // addUsage 把一次请求的用量累加进整体。
+//
+// InclusiveInput 跟着 one 走：它是"这套数字的口径"，不是可累加的数值。
+// 同一个会话不会中途换协议（切换模型时由调用方重置基线），所以直接覆盖即可。
 func addUsage(total, one Usage) Usage {
 	return Usage{
 		InputTokens:      total.InputTokens + one.InputTokens,
 		OutputTokens:     total.OutputTokens + one.OutputTokens,
 		CacheReadTokens:  total.CacheReadTokens + one.CacheReadTokens,
 		CacheWriteTokens: total.CacheWriteTokens + one.CacheWriteTokens,
+		InclusiveInput:   one.InclusiveInput,
 	}
 }
 
@@ -939,6 +1058,13 @@ func (d *Driver) startTurn(turnIndex int) ([]Effect, error) {
 	d.round = round
 	d.depth = round.depth
 	d.busy = BusyStreaming
+	// 本轮第一步：记下"起点"，本轮结束时的计量行据此算平均每步成本。
+	// 放在 d.steps++ 之前，且只在第一步记 —— 工具续轮不能再覆盖起点，
+	// 否则永远算成"1 步"。
+	if round.turn == 0 {
+		d.roundStepsAtStart = d.steps
+		d.roundUsageAtStart = d.totalUsage
+	}
 	// 每发起一次请求算一步（工具续轮、插话续轮都各算一步，见 Counts）
 	d.steps++
 
@@ -997,27 +1123,51 @@ func (d *Driver) buildRequest() providers.ChatRequest {
 	if replacedImages > 0 {
 		d.noteVisionImages(replacedImages)
 	}
-	// 未读通知：追加成**最后一条 user 消息**，但不写进 Conversation。
+	// 临时注入（未读通知、上下文计量行）放进 req.Trailing，**不进 Messages**。
 	//
-	// 三个要点：
-	//  1. 只在这里追加 ⇒ 历史不变 ⇒ 下次请求不会重复带上它
-	//     （host 侧还会记录"哪些已通知过"，避免同一条反复提醒）
-	//  2. 追加在末尾（user 角色）⇒ 两家协议都接受，不会出现"以 assistant 结尾"
-	//  3. 内容只列清单、不含正文：正文让模型自己决定怎么取，
-	//     这样通知正文不会长期占据上下文
-	if d.opts.SubagentNotice != nil {
-		if notice := strings.TrimSpace(d.opts.SubagentNotice()); notice != "" {
-			history = append(history, message.Message{
-				MessageID: "subagent-notice",
-				Role:      message.RoleUser,
-				Parts:     []message.Part{message.NewTextPart(notice)},
+	// 为什么单独一路（这里踩过坑，值得写清楚）：
+	//   - 它们不写 Conversation、不落盘 —— 历史不变，下一轮不会重复累积；
+	//   - 但"历史不变"**不等于**"prompt cache 能命中"：缓存比的是**请求字节的
+	//     公共前缀**。这两条内容每轮都在变（计量行的数字一轮一个样），一旦当成
+	//     普通消息追加在末尾，Anthropic 的 cache_control 断点会打在它们身上、
+	//     OpenAI 的最长公共前缀也被它们截断 —— 整段历史白缓存一遍。
+	//   - Trailing 由 providers 层负责"追加在断点之后"，所以前缀只到历史末尾。
+	var trailing []message.Message
+	// 环境信息：**只在首轮**注入（参照 FreeHand 把环境放在第一条消息里）。
+	//
+	// 为什么只首轮：cwd/OS/shell/日期这些在会话里几乎不变，每轮都发等于
+	// 白花钱；而首轮给一次就够模型用到底（它自己会记住）。
+	// 为什么也走 Trailing 而不是历史：它不该占着历史的位置（压缩会把它一起
+	// 折叠、重放时又没有它），而 Trailing 的生命周期正好是"这一次请求"。
+	if d.opts.Environment != nil && len(history) <= 2 {
+		if env := strings.TrimSpace(d.opts.Environment()); env != "" {
+			trailing = append(trailing, message.Message{
+				Role:  message.RoleUser,
+				Parts: []message.Part{message.NewTextPart(env)},
 			})
 		}
 	}
+	if d.opts.SubagentNotice != nil {
+		if notice := strings.TrimSpace(d.opts.SubagentNotice()); notice != "" {
+			trailing = append(trailing, message.Message{
+				Role:  message.RoleUser,
+				Parts: []message.Part{message.NewTextPart(notice)},
+			})
+		}
+	}
+	// 上下文计量行**不在这里注入** —— 它走"写进历史"那条路（见
+	// appendStatusMessage）：每次模型调用结束后追加一条，之后永不改动。
+	//
+	// 为什么不在请求里现算现塞（Trailing）：实测那样会**每隔一轮命中率掉到 0**
+	// —— Trailing 的内容不落盘，下一轮请求里它就不存在了，于是上一轮缓存的
+	// 尾部（含 status）整段无法复用。写进历史则是纯追加，前缀天然稳定。
 	req := providers.ChatRequest{
-		Model:       d.opts.Selection.Model,
-		System:      d.opts.SystemPrompt,
-		Messages:    history,
+		Model:    d.opts.Selection.Model,
+		System:   d.opts.SystemPrompt,
+		Messages: history,
+		Trailing: trailing,
+		// 会话 id 作为缓存粘性键：它永不变化，且不含对话内容。
+		CacheKey:    cacheKeyOrEmpty(d.conv.ContextID()),
 		Temperature: d.opts.Temperature,
 		MaxTokens:   d.opts.MaxTokens,
 	}
@@ -1300,6 +1450,9 @@ func (d *Driver) ApplyStreamDelta(messageID string, ev providers.Event) ([]Effec
 		if ev.CacheReported {
 			round.usage.CacheReadTokens = ev.CacheReadTokens
 			round.usage.CacheWriteTokens = ev.CacheWriteTokens
+			// 口径随事件一起记：下游（计量行/状态条）靠它决定要不要把
+			// 命中数加进"总输入"，不能靠猜字段。
+			round.usage.InclusiveInput = ev.InclusiveInput
 		}
 		// **同时更新 lastUsage**：有工具调用的回合里 round 会跨多次请求存活，
 		// 但下一轮请求一开始 round 就被换掉了；只在"回合彻底结束"时记一份
@@ -1401,6 +1554,50 @@ func (d *Driver) StreamClosed(messageID string) []Effect {
 	return d.failStream(messageID, "连接意外中断（未收到结束标记）")
 }
 
+// appendStatusMessage 把本轮结束时的计量值写进历史（追加一条，之后永不改动）。
+//
+// 这是 FreeHand 的做法（agent.py：每轮工具执行完、save_transcript() 之前
+// append_note(status_line())）。三条理由，值得记下来：
+//
+//  1. **缓存**：prompt cache 比的是请求字节的公共前缀。写进历史 ⇒ 历史只追加
+//     ⇒ 前缀稳定。实测 7 轮（deepseek-v4.1-flash / Anthropic）：写历史
+//     97/99/0/0/93/0/93；走临时注入（Trailing）0/94/0/94/0/93/0 —— 后者
+//     每隔一轮就整段重算，因为临时内容下一轮就不存在了，上一轮缓存的尾部
+//     无法复用。
+//  2. **信息更准**：模型看到的是"当时"的用量轨迹，而不是此刻的瞬时值。
+//  3. **不可变**：写进去就不再改，重放出来的历史与在线跑的一模一样。
+//
+// 只在**回合正常结束**时写：工具续轮、被中断的回合都不写，否则历史里会出现
+// 半截数字，而它一旦写进去就不会再变（错的事实比没有更糟）。
+//
+// 角色用 RoleUser：两家协议都接受 user 文本。界面那"多出来的一条"由
+// MetadataStatus 标记解决 —— 渲染层据此可以选择不显示或弱化显示。
+func (d *Driver) appendStatusMessage() []Effect {
+	text := d.statusLine()
+	if text == "" {
+		return nil
+	}
+	messageID, err := conversation.NewMessageID()
+	if err != nil {
+		return nil
+	}
+	msg := message.Message{
+		MessageID: messageID,
+		Role:      message.RoleUser,
+		Parts:     []message.Part{message.NewTextPart(text)},
+		Metadata:  message.Metadata{message.MetadataStatus: true},
+	}
+	entry, err := d.conv.AddMessage(msg, conversation.StatusComplete)
+	if err != nil {
+		return nil
+	}
+	entry.SetFinishedAt(time.Now())
+	return []Effect{
+		recordMessageOutput(d.roundSeq, 0, *entry.Message, conversation.StatusComplete, ""),
+		Changed{},
+	}
+}
+
 // finishStream 正常结束：落盘推理与工具调用，决定下一步。
 func (d *Driver) finishStream(messageID, _ string) []Effect {
 	round := d.round
@@ -1440,6 +1637,9 @@ func (d *Driver) finishStream(messageID, _ string) []Effect {
 	// 在事件里累加会把同一个请求算两遍。finishStream 是「一次请求结束、用量
 	// 已是最终值」的唯一确定时点，一个 turn 恰好累加一次。
 	d.totalUsage = addUsage(d.totalUsage, round.usage)
+	// 花费同期累加：用**累计用量 × 单价**重算，而不是累加每次的浮点结果
+	// （几百轮之后浮点误差会显性化，而总量本来就有精确值）。
+	d.totalCostUSD = costOf(d.totalUsage, d.opts.Cost)
 
 	if len(calls) == 0 {
 		usage := round.usage
@@ -1450,12 +1650,20 @@ func (d *Driver) finishStream(messageID, _ string) []Effect {
 		d.reset()
 		// 正常结束：记住真实用量，并检查是否该自动压缩（driver 决策，UI 只执行）
 		d.recordUsage(usage)
-		// **静默溢出**：网关没报错就接受了超限请求，但真实用量已经吃满窗口。
+		// 计量行：把**这一轮结束时的**用量写进历史（追加一条，之后永不改动）。
 		//
-		// 对齐 pi 的 Case 2：z.ai 这类网关超限不报错，而是默默接受，
-		// 等到下一轮才突然失败（甚至开始静默截断上下文）。
-		// 判据用**服务端回的真实 usage**（不是本地估算）：
-		// input + cacheRead 就是这次实际喂进去的量。
+		// 对齐 FreeHand（agent.py 主循环里 append_note(status_line()) 紧跟在
+		// 每轮工具执行之后、save_transcript() 之前）。为什么必须"写进历史 +
+		// 永不改动"：prompt cache 比的是请求字节的公共前缀，历史只追加才稳定。
+		// 实测三种做法（7 轮，deepseek-v4.1-flash / Anthropic 协议）：
+		//   写进历史      97/99/0/0/93/0/93   ← 整体最高
+		//   走 Trailing   0/94/0/94/0/93/0    ← 每隔一轮整段重算
+		//   完全不加      95~99（最高，但模型看不到用量）
+		//
+		// 界面"多出来一条"的问题由消息类型解决（MetadataStatus）：渲染层可以选择
+		// 不显示或显示成弱化的系统行，所以它不是噪声。
+		effects = append(effects, d.appendStatusMessage()...)
+		// **静默溢出**：网关没报错就接受了超限请求，但真实用量已经吃满窗口。
 		silentOverflow := d.effectiveWindow() > 0 &&
 			usage.InputTokens+usage.CacheReadTokens > d.effectiveWindow()
 		compact := d.autoCompactEffects(silentOverflow)
@@ -1918,8 +2126,12 @@ func (d *Driver) Stop() []Effect {
 				entry.AddPart(part)
 			}
 		}
-		// 未配对的调用必须有结果，否则整条会话之后都无法再发请求
-		changed := providers.SettleUnfinishedToolCalls(entry.Message, "已中止：用户停止了生成。")
+		// 未配对的调用必须有结果，否则整条会话之后都无法再发请求。
+		//
+		// 文案带 `[harness]` 前缀（参照 FreeHand 的约定）：模型看到这个前缀
+		// 就知道是框架在说话 —— 是"用户按了停止"，而不是工具自己返回的结论，
+		// 因而不会把半截输出当成结果继续推理。
+		changed := providers.SettleUnfinishedToolCalls(entry.Message, d.tr("harness.toolStopped"))
 		switch d.busy {
 		case BusyStreaming:
 			_ = d.conv.CancelStream(messageID)

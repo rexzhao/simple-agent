@@ -395,24 +395,47 @@ func chooseBoundary(history []message.Message, budget int) int {
 		start = i
 	}
 	// 往前挪到 user 消息
+	//
+	// 计量行（[status]）虽然也是 user 角色，但**不是用户说的话**：
+	// 把边界切在它上面，会把真正的用户提问划进折叠区，保留区变成
+	// “一条框架自己写的账单 + 后面的回答” —— 会话语义就断了。
 	for i := start; i < len(history); i++ {
-		if history[i].Role == message.RoleUser {
+		if isUserTurnStart(history[i]) {
 			return i
 		}
 	}
 	// 没找到：退到最后一条 user 消息
 	for i := len(history) - 1; i >= 0; i-- {
-		if history[i].Role == message.RoleUser {
+		if isUserTurnStart(history[i]) {
 			return i
 		}
 	}
 	return len(history)
 }
 
-// lastUserIndex 返回最后一条 user 消息的下标（没有则 0）。
+// isUserTurnStart 判断这条消息是不是“用户的一轮起点”。
+//
+// 排除两类不是用户说话的 user 角色消息：
+//   - 计量行（[status]）：框架每轮结束时写的；
+//   - 已删除的：模型自己删掉的，不该再当成边界。
+func isUserTurnStart(msg message.Message) bool {
+	if msg.Role != message.RoleUser {
+		return false
+	}
+	if msg.StatusOnly() || msg.DeletedFromContext() {
+		return false
+	}
+	return true
+}
+
+// lastUserIndex 返回最后一条用户消息的下标（没有则 0）。
+//
+// 用于“预算宽裕但必须压缩”时的兜底：把最后一轮之前的内容折叠掉。
+//
+// 跳过计量行是必要的：它也是 user 角色，但不是用户说的话。
 func lastUserIndex(history []message.Message) int {
 	for i := len(history) - 1; i >= 0; i-- {
-		if history[i].Role == message.RoleUser {
+		if isUserTurnStart(history[i]) {
 			return i
 		}
 	}

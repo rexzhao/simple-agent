@@ -280,6 +280,13 @@ func (c *Client) itemView(item timeline.Item, conv *conversation.Conversation, i
 	case timeline.KindContent:
 		view.Kind = "content"
 		view.Message = c.messageView(item, conv, idle)
+	case timeline.KindStatus:
+		// 计量行：**不下发**（Kind 留空 → 手机端跳过）。
+		//
+		// 与桌面端保持一致（那里默认也不渲染）。它是给模型看的预算信息，
+		// 用户自己的状态条已经有同样的数字；下发过去只会让手机列表里
+		// 多一条看不懂的 "[status] turn 3 · …"。
+		view.Kind = ""
 	}
 	return view
 }

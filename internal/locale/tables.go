@@ -162,6 +162,9 @@ var zhTable = map[string]string{
 	// "缓存 0%" 会让人以为缓存失效了。
 	"composer.cacheHit":   "缓存 %s%%",
 	"composer.cacheHint":  "本次输入里有 %s 命中缓存（共 %s）",
+	// 累计花费：**只有配了价格的模型才显示**（driver.Options.Cost）。
+	// 没配就整段不出现 —— 编一个数字比不显示更糟。
+	"composer.cost":       "花费 %s",
 	"composer.usageLabel":         "上下文用量",
 	"composer.turns":              "%d 轮",
 	"composer.steps":              "%d 步",
@@ -324,6 +327,13 @@ var zhTable = map[string]string{
 	"notice.roundLimit":      "已达到工具调用轮数上限（%d 轮），本轮结束。可以继续发送消息。",
 	"notice.stillNearLimit":  "最近一轮的内容过大，压缩后仍然接近上下文上限。",
 	"notice.defaultWindow":   "没有配置这个模型的上下文窗口，已按 32k 处理；可以在配置里设置 context_window。",
+
+	// 给模型看的 harness 说明（以 [harness] 开头：模型据此区分"框架在说话"
+	// 与"工具/用户的结果"）。只陈述事实，不替模型决定下一步。
+	"harness.toolNoResult":     "[harness] 这个工具调用没有结果：进程在它返回之前就退出了。需要的话请重新执行。",
+	"harness.toolStopped":      "[harness] 用户停止了这一轮：这次工具调用没有结果，已中止。",
+	"harness.turnInterrupted":  "[harness] 上一轮回答没有正常结束（进程在生成回复时退出了）。已写出的内容保留在历史里，可能并不完整。",
+	"harness.roundInterrupted": "[harness] 上一次请求没有走完（进程在请求过程中退出了）。如果需要继续，请先确认已经做到哪一步。",
 
 	// 会话/日志
 	"session.defaultTitle": "新会话",

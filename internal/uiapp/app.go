@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -707,6 +708,12 @@ func (s *Session) historyTexts() []string {
 	var out []string
 	for _, entry := range s.Conversation().Entries() {
 		if entry.Message == nil || entry.Message.Message.Role != message.RoleUser {
+			continue
+		}
+		// 计量行**不是**用户说的话：它是框架在回合结束后追加的。
+		// 不排掉的话，↑ 翻历史会翻出 "[status] turn 3 · context …"。
+		if entry.Message.Message.Metadata != nil &&
+			entry.Message.Message.Metadata[message.MetadataStatus] == true {
 			continue
 		}
 		var builder strings.Builder
@@ -1792,7 +1799,41 @@ func (a *App) renderChatItem(c *ui.Context, item chatItem) {
 		a.renderContent(c, item.Refs)
 	case itemProcess:
 		a.renderProcessItem(c, item)
+	case itemStatus:
+		// 计量行**默认不渲染**（见 itemStatus 的注释）。
+		// 打开调试开关时才显示成一条弱化的系统行，方便核对"模型到底看到了什么"。
+		if a.showStatusLines() {
+			a.renderStatusLine(c, item)
+		}
 	}
+}
+
+// showStatusLines 报告是否把计量行画进会话列表。
+//
+// 默认关：用户的状态条已经显示同样的信息，列表里再来一条纯属噪声。
+// 排查时（想看模型到底看到了什么数字）可以打开：
+//
+//	SIMPLE_AGENT_SHOW_STATUS_LINES=1
+func (a *App) showStatusLines() bool {
+	return os.Getenv("SIMPLE_AGENT_SHOW_STATUS_LINES") != ""
+}
+
+// renderStatusLine 把计量行画成一条弱化的系统行（不占用户气泡的视觉分量）。
+func (a *App) renderStatusLine(c *ui.Context, item chatItem) {
+	theme := c.Theme()
+	if len(item.Refs) == 0 {
+		return
+	}
+	text := ""
+	for _, part := range item.Refs[0].Chat.Message.Parts {
+		if value, ok := part.AsText(); ok {
+			text += value
+		}
+	}
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	ui.Text(c, text).FontSize(11).TextColor(theme.TextMuted)
 }
 
 // emptyStatePane 渲染"一个会话都没有"的主区域：提示 + 新建按钮。
@@ -3976,57 +4017,39 @@ func (a *App) statusBar(c *ui.Context, session *Session, theme *ui.Theme) {
 		}
 
 		ui.Spacer(c)
+		// 花费：**配了价格才显示**。没配时整段不出现 —— 编一个数字比不显示更糟。
+		// 与给模型的计量行同源（driver.costOf），两边数字对得上。
+		if cost, configured := session.TotalCostUSD(); configured {
+			ui.Text(c, a.tr("composer.cost", driver.FormatCostUSD(cost))).
+				FontSize(11).TextColor(theme.TextMuted)
+		}
 		ui.Text(c, a.tr("composer.turns", counts.Turns)).FontSize(11).TextColor(theme.TextMuted)
 		ui.Text(c, a.tr("composer.steps", counts.Steps)).FontSize(11).TextColor(theme.TextMuted)
 	})
 }
 
-// cacheHitBasisPoints 返回缓存命中率（单位：千分比）。
+// formatCostUSD 已上移到 driver.FormatCostUSD（计量行与状态条共用一份，
+// 两边数字必须一致）。
+
+// cacheHitBasisPoints 返回缓存命中率（单位：万分比，显示时 /100 保留两位）。
 //
-// **两家 provider 的 input 语义不同，不能用一个公式套**：
+// **口径只有一份**：driver.Usage.CacheHitBasisPoints。这里只是转发。
 //
-//	OpenAI     prompt_tokens **已包含**命中部分 → 分母就是 InputTokens
-//	Anthropic  input_tokens **不含**缓存读写     → 分母要三者相加
+// 以前这里自己实现了一份，靠 `CacheWriteTokens > 0` 猜协议；可是 Anthropic
+// 在"整段命中、没有新写入"的那些请求上 cache_creation 恰好是 0，于是一部分
+// 请求按 OpenAI 公式算（read / input，而 read 其实不包含在 input 里），
+// 会话累计值就把命中率显示成 99.99% 或明显偏高/偏低 —— 与真实值对不上。
+// 判据改成"协议字段 + 数字自洽"两条，见 driver.Usage.CacheHitBasisPoints。
 //
-// 怎么区分？CacheWriteTokens 只有 Anthropic 才有（OpenAI 是自动缓存、
-// 没有"写入费"这个概念）。所以：
-//   - CacheWrite > 0 → Anthropic 口径
-//   - 否则           → OpenAI 口径
-//
-// 这个判据在"Anthropic 本次没写缓存"时会退化，但那也正是 OpenAI 口径的
-// 算法（分母=Input），结果仍然正确。
+// 返回 -1 表示没有数据（调用方不显示，而不是显示一个编出来的 0%）。
 func cacheHitBasisPoints(usage driver.Usage) int {
-	var total int
-	if usage.CacheWriteTokens > 0 {
-		// Anthropic：input 不含缓存，三者相加才是完整输入
-		total = usage.CacheReadTokens + usage.CacheWriteTokens + usage.InputTokens
-	} else {
-		// OpenAI：prompt_tokens 已含命中部分
-		total = usage.InputTokens
-		if total < usage.CacheReadTokens {
-			// 防御：个别网关的 prompt_tokens 不含缓存，以两者的较大值为准
-			total = usage.CacheReadTokens
-		}
+	if points := usage.CacheHitBasisPoints(); points >= 0 {
+		return points
 	}
-	if total <= 0 {
-		return 0
-	}
-	// **向下取整到两位小数，并且不显示 100%**。
-	//
-	// 缓存不可能真的全命中：本轮新增的那段提示词（最新用户消息、最新工具
-	// 结果）必然要重新计算，至少占几百 token。99.996% 四舍五入成 100% 会让
-	// 人以为"这次一分钱没花"，反而不可信。
-	//
-	// 所以上限压在 99.99：显示"缓存 99.99%"是诚实的；真到 100 时宁可少报一点。
-	//
-	// 返回值单位是**千分比**（99.93% → 9993），显示时再除以 100 保留两位小数。
-	// 用整数算避免浮点误差（0.1+0.2 那类问题在百分比上会显示成 99.989999%）。
-	basisPoints := usage.CacheReadTokens * 10_000 / total
-	if basisPoints > 9_999 {
-		basisPoints = 9_999
-	}
-	return clampInt(basisPoints, 0, 9_999)
-} // formatBasisPoints 把千分比转成两位小数的百分比字符串（9993 → "99.93"）。
+	return 0
+}
+
+// formatBasisPoints 把万分比转成两位小数的百分比字符串（9993 → "99.93"）。
 // 不返回浮点再 fmt：百分比只有两位小数，用整数拆整个/小数部分最直观，
 // 也避免 9993/100 = 99.93000000000001 这种显示。
 func formatBasisPoints(basisPoints int) string {

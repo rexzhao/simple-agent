@@ -92,6 +92,8 @@ type ModelConfig struct {
 	Vision bool
 	// ExtraBody 是这个模型特有的请求体参数（如 reasoning_effort / thinking）。
 	ExtraBody map[string]any
+	// Cost 是这个模型的价格（美元/百万 token）。零值 = 未配置。
+	Cost ModelCost
 }
 
 // Model 按 ID 查找模型配置。
@@ -187,6 +189,27 @@ type ChatRequest struct {
 	Tools       []ToolSpec
 	Temperature *float64
 	MaxTokens   int
+	// Trailing 是本轮**临时注入**的消息（未读通知、上下文计量行）。
+	//
+	// 关键区别：它们会发给模型，但
+	//   - 不写进 Conversation、不落盘（下一轮不会重复累积）；
+	//   - **不参与 prompt cache 的断点位置** —— 缓存断点只到 Messages 的末尾。
+	//
+	// 为什么必须分开：这两条内容每轮都在变（计量行的数字一轮一个样）。
+	// 若把它们当普通消息追加在末尾，Anthropic 的 cache_control 会打在它们身上，
+	// 下一轮前缀一比对就断在那里 —— 整段历史白缓存一遍；
+	// OpenAI 的前缀缓存同理，最长公共前缀会止步于历史末尾之前。
+	// 单独放一个字段，注入是自由的、前缀是稳定的。
+	Trailing []message.Message
+	// CacheKey 是本会话的稳定标识（会话 id）。给了就随请求发出去，
+	// 让网关/服务端把同一会话的多轮请求路由到同一个 prompt cache 分片。
+	//
+	// 为什么要它：缓存分片是**有粘性的**。同一段前缀落到不同分片上，命中率
+	// 就随机波动（实测 paperhub 网关：不带 key 时命中率在 0~95% 之间跳）。
+	// FreeHand 也是这么做的（prompt_cache_key + session_id 请求头）。
+	//
+	// 只发**会话 id**，不含任何对话内容。
+	CacheKey string
 	// ReasoningEffort 覆盖思考档位：
 	//   ""    沿用模型配置（providers 里的 reasoning_effort）
 	//   "off" 显式关闭（请求体里不带 reasoning_effort）
@@ -267,6 +290,15 @@ type Event struct {
 	// 所以缓存字段要按「带了才覆盖」处理，而这个标记就是"带没带"。
 	// OpenAI 的 usage 只有一块，带就 true。
 	CacheReported bool
+	// InclusiveInput 表示 InputTokens **已经包含**命中缓存的部分。
+	//
+	// 两家协议口径不同，必须由解析器如实声明（下游不能靠猜字段：
+	// Anthropic 在"整段命中、没有新写入"那一轮 cache_creation 恰好是 0，
+	// 猜错就会算出"命中比总数还大"）：
+	//
+	//	OpenAI     prompt_tokens 含命中部分  → true
+	//	Anthropic  input_tokens 是未命中部分 → false
+	InclusiveInput bool
 
 	// 结束/错误
 	StopReason string

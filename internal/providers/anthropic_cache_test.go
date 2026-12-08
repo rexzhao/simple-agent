@@ -52,17 +52,16 @@ func TestAnthropicCacheControlBreakpoints(t *testing.T) {
 		t.Fatalf("最后一个 tool 应带 cache_control：%v", tools[len(tools)-1])
 	}
 
-	// 3) 最后一条消息的最后一个 block 上有
+	// 3) **最后一条**消息的最后一个 block 上有（末尾断点）
+	//
+	// 实测（paperhub /anthropic）：只有末尾断点能命中，system/tools 单独打点
+	// 或打第一条都是 0%。末尾位置每轮移动，所以必须让"最后一条消息"的内容
+	// 不可变 —— 计量行固化进历史正是为此（见 statusline.go）。
 	messages := parsed["messages"].([]any)
 	last := messages[len(messages)-1].(map[string]any)
-	blocks := last["content"].([]any)
-	if !hasCacheControl(blocks[len(blocks)-1]) {
+	lastBlocks := last["content"].([]any)
+	if !hasCacheControl(lastBlocks[len(lastBlocks)-1]) {
 		t.Fatalf("最后一条消息应带 cache_control：%v", last)
-	}
-	// 前面的消息不该有
-	first := messages[0].(map[string]any)
-	if hasCacheControl(first["content"].([]any)[0]) {
-		t.Fatalf("第一条消息不该打点：%v", first)
 	}
 }
 

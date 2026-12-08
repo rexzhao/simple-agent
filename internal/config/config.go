@@ -30,8 +30,18 @@ type Config struct {
 	ActiveModel    string `toml:"active_model" yaml:"active_model"`
 	// SystemPrompt 是追加在默认系统提示后的内容。
 	SystemPrompt string `toml:"system_prompt" yaml:"system_prompt"`
-	// AllowShell 是权限档位：true = 完全权限（允许执行命令，且路径工具不限制工作区），
-	// false = 工作区内修改（不执行命令，路径限制在工作区内）。默认 **关闭**（对齐 Rust 版）。
+	// AllowShell 是**遗留开关**，现在恒为 true（保留字段只为兼容旧配置）。
+	//
+	// 为什么取消它：工具表已经精简到只有 bash（MinimalTools），此时
+	// allow_shell=false 的后果是"模型一个工具都没有"—— 它同时还是
+	// "路径工具不限制工作区"的开关，而路径工具已经不在了。所以这个开关
+	// 只剩一个自相矛盾的含义，配置它毫无意义。
+	//
+	// 保留字段（而不是彻底删除）的理由：旧配置文件里写着 allow_shell: true/false
+	// 的会继续被接受，命令行 --allow-shell / --no-shell 也继续被吃掉 ——
+	// 否则老脚本会因为"未知参数"直接启动失败。
+	//
+	// Deprecated: bash 现在始终可用；这个字段不再影响行为。
 	AllowShell bool `toml:"allow_shell" yaml:"allow_shell"`
 	// DisableWebFetch 关闭 web_fetch（联网抓取页面）。
 	//
@@ -41,6 +51,17 @@ type Config struct {
 	DisableWebFetch bool `toml:"disable_web_fetch" yaml:"disable_web_fetch"`
 	// MaxToolRounds 是一次用户输入内最多几轮工具调用（0 = 不限，默认 12）。
 	MaxToolRounds int `toml:"max_tool_rounds" yaml:"max_tool_rounds"`
+	// MinimalTools 只给模型 **shell 一个工具**（默认开启 = 只有 bash）。
+	//
+	// 参照 FreeHand（microsoft/FreeHand）的取舍：工具越多，提示与 schema 越
+	// 长，模型在"用哪个工具"上的开销也越大；能力强的模型用一个 shell 就能
+	// 组合出读写、检索、跑测试。其它工具的代码没有删，改这一项就整套回来。
+	MinimalTools bool `toml:"minimal_tools" yaml:"minimal_tools"`
+	// StatusLine 在每次请求末尾给模型一行用量（上下文/缓存/耗时）。
+	//
+	// 默认开启：模型自己看得见"上下文还剩多少"，才会主动收敛而不是一直堆。
+	// 关掉它 = 现状（用量只在界面上给用户看）。
+	StatusLine bool `toml:"status_line" yaml:"status_line"`
 	// Workspace 是工具的工作区根目录（默认当前目录）。
 	Workspace string `toml:"workspace" yaml:"workspace"`
 	// DataDir 是会话数据目录（默认按平台取值）。
@@ -135,6 +156,13 @@ type ProviderOverride struct {
 	// 不写 = 全部打开（system + 最后一个 tool + 最后一条消息）。
 	// 写成 cache_control: none 可整体关闭。
 	CacheControl *CacheControlEntry `toml:"cache_control" yaml:"cache_control"`
+	// IncludeUsage 控制是否发 stream_options.include_usage（只对 OpenAI 兼容协议）。
+	//
+	// **不写 = 开**（OpenAI 兼容协议默认开）：绝大多数网关支持它，而关掉就拿不到
+	// usage —— 界面上既没有缓存命中率也没有 token 统计，还不报错，很难查。
+	//
+	// 只在"这个网关不认该字段、多一个就 400"时才需要显式关掉。
+	IncludeUsage *bool `toml:"include_usage" yaml:"include_usage"`
 }
 
 // CacheControlEntry 是缓存断点的配置。
@@ -197,8 +225,47 @@ type ModelEntry struct {
 	ReasoningEfforts []string `toml:"reasoning_efforts" yaml:"reasoning_efforts"`
 	// ExtraBody 是这个模型特有的请求体参数（额外的兜底入口）。
 	ExtraBody map[string]any `toml:"extra_body" yaml:"extra_body"`
+	// Cost 是这个模型的价格（美元/百万 token），用于在状态条与给模型的
+	// 计量行里显示花费。**不写 = 不显示花费**（不编造数字）。
+	//
+	//	cost:
+	//	  input: 0.3          # $/百万 输入 token
+	//	  output: 1.2         # $/百万 输出 token
+	//	  cache_read: 0.006   # 命中缓存的输入单价（可省）
+	//	  cache_write: 0      # 写入缓存单价（Anthropic 独有，可省）
+	Cost *ModelCostEntry `toml:"cost" yaml:"cost"`
 	// params 收集「直接写在模型上的」请求体参数（如 reasoning_effort）。
 	params map[string]any
+}
+
+// ModelCostEntry 是模型价格配置（美元/百万 token）。
+//
+// 单位与 pi（packages/ai 的 ModelCostRates）一致，方便直接抄厂商价目表：
+// float64 用指针接收 nil，表示"没配这一项"（cacheRead 不写就等于 input 单价，
+// 见 resolve）。
+type ModelCostEntry struct {
+	Input      float64  `toml:"input" yaml:"input"`
+	Output     float64  `toml:"output" yaml:"output"`
+	CacheRead  *float64 `toml:"cache_read" yaml:"cache_read"`
+	CacheWrite *float64 `toml:"cache_write" yaml:"cache_write"`
+}
+
+// resolve 转成 providers.ModelCost；没配置返回零值（= 不显示花费）。
+func (c *ModelCostEntry) resolve() providers.ModelCost {
+	if c == nil {
+		return providers.ModelCost{}
+	}
+	cost := providers.ModelCost{Input: c.Input, Output: c.Output}
+	// cacheRead 不写时按 input 价：宁可高估花费，也不假装缓存免费。
+	// （真正"缓存不要钱"的情形很少见，而漏算会让用户以为比实际便宜。）
+	cost.CacheRead = c.Input
+	if c.CacheRead != nil {
+		cost.CacheRead = *c.CacheRead
+	}
+	if c.CacheWrite != nil {
+		cost.CacheWrite = *c.CacheWrite
+	}
+	return cost
 }
 
 // UnmarshalYAML 支持两种写法：裸字符串（旧格式）与对象。
@@ -404,6 +471,23 @@ func (m ModelEntry) requestParams(kind string) map[string]any {
 func Defaults() Config {
 	return Config{
 		MaxToolRounds: 12,
+		// bash 始终可用（allow_shell 已取消，见字段注释）。
+		//
+		// 在 Defaults 里显式置 true 而不是依赖零值：好几处下游代码仍在读
+		// 这个字段（路径工具的工作区限制等），零值 false 会让它们走到
+		// "工作区内修改"那条分支 —— 而那条分支已经没有对应的工具了。
+		AllowShell: true,
+		// 默认给模型看用量：这是**只增不减**的信息量（一轮一行），
+		// 而它能明显减少"上下文快满了还在堆输出"的情况。
+		StatusLine: true,
+		// 默认只给模型 shell 一个工具（对齐 FreeHand 的形态）。
+		//
+		// 这个默认值是**刻意选的**，不是"顺手"：工具越多，系统提示与 schema
+		// 越长、模型在"该用哪个工具"上的开销越大，而能力强的模型用一个 shell
+		// 就能组合出读写、检索、跑测试。
+		//
+		// 其它工具的代码都还在：配置里写 `minimal_tools: false` 就整套回来。
+		MinimalTools: true,
 	}
 }
 
@@ -420,6 +504,12 @@ func Load(path string, args []string) (Config, error) {
 	} else if !os.IsNotExist(err) {
 		return cfg, fmt.Errorf("读取配置文件 %s 失败：%w", path, err)
 	}
+	// allow_shell 已取消：**强制**为 true，忽略配置文件里的旧值。
+	//
+	// 为什么要在解码后显式覆盖而不是只改 Defaults：旧配置文件里写着
+	// allow_shell: false，解码会把它盖掉，下游的路径逻辑就会走"限制在
+	// 工作区内"的分支 —— 而那些工具其实已经不在表里，纯属死代码里的陷阱。
+	cfg.AllowShell = true
 
 	applyEnv(&cfg)
 	if err := applyArgs(&cfg, args); err != nil {
@@ -479,14 +569,15 @@ func decode(path string, data []byte, cfg *Config) error {
 
 // applyEnv 应用环境变量覆盖。
 func applyEnv(cfg *Config) {
+	// SIMPLE_AGENT_ALLOW_SHELL 已被忽略（allow_shell 取消，bash 恒可用）。
+	//
+	// 保留对它的**识别**（不报错、不警告）是为了兼容老脚本 —— 但不再写回
+	// cfg.AllowShell：那个字段现在恒为 true，被环境变量改成 false 会让
+	// 下游的路径逻辑走到"限制在工作区内"的分支（那些工具其实已经不在表里了）。
 	if v, ok := os.LookupEnv("SIMPLE_AGENT_ALLOW_SHELL"); ok {
-		value, recognized := parseBool(v)
-		if !recognized {
-			// 拼错了要能看出来，否则用户会纳闷「为什么设置了没生效」
-			log.Printf("警告：SIMPLE_AGENT_ALLOW_SHELL=%q 无法识别，按关闭处理"+
-				"（可用值：1/true/yes/on 或 0/false/no/off）", v)
+		if _, recognized := parseBool(v); !recognized {
+			log.Printf("提示：SIMPLE_AGENT_ALLOW_SHELL=%q 无法识别；该开关已取消，bash 始终可用", v)
 		}
-		cfg.AllowShell = value
 	}
 	if v, ok := os.LookupEnv("SIMPLE_AGENT_DATA"); ok && v != "" {
 		cfg.DataDir = v
@@ -506,10 +597,13 @@ func applyEnv(cfg *Config) {
 func applyArgs(cfg *Config, args []string) error {
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
-		case "--allow-shell":
-			cfg.AllowShell = true
-		case "--no-shell":
-			cfg.AllowShell = false
+		case "--allow-shell", "--no-shell":
+			// **静默吞掉**（不再影响行为）：bash 现在始终可用，见 AllowShell 的注释。
+			//
+			// 为什么不直接删掉这两个 case：删了会掉进下面的 default 分支，直接
+			// 返回「未知参数」错误 —— 任何还在传 --allow-shell 的老启动脚本会
+			// 立刻起不来。静默接受既兼容老脚本，也不误导人以为它还有用
+			// （--help 里已经移除这两行）。
 		case "--no-web":
 			cfg.DisableWebFetch = true
 		case "--workspace", "-w":
@@ -585,8 +679,6 @@ func Help() string {
   --tls-print-fingerprint  生成/读取证书并打印指纹后退出，方便填到客户端
                      注意：默认不启用加密；加密与 --token 互不替代，建议同时用
   relay              子命令：simple-agent relay --listen 0.0.0.0:7900 --token 口令，只做帧转发
-  --allow-shell        完全权限：启用 bash/pwsh，且路径工具不再限制工作区（默认关闭）
-  --no-shell           工作区内修改：关闭命令执行，路径限制在工作区内
   --no-web             关闭 web_fetch（联网抓取网页；默认开启）
   --workspace, -w DIR  工作区根目录（默认当前目录；相对路径与默认搜索目录的基准）
   --config, -c FILE    配置文件路径（默认见下）
@@ -605,7 +697,6 @@ func Help() string {
   DEEPSEEK_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY / MOONSHOT_API_KEY
   ZHIPU_API_KEY / DASHSCOPE_API_KEY     提供商凭据
   DEEPSEEK_API_KEY                      web_search 用（没配就不注册该工具；web_fetch 不需要）
-  SIMPLE_AGENT_ALLOW_SHELL=1            启用命令执行
   SIMPLE_AGENT_MAX_TOOL_ROUNDS=N        工具轮数上限
   SIMPLE_AGENT_DATA=DIR                 数据目录
   SIMPLE_AGENT_LANG=auto|zh|en          界面语言（默认 auto，跟随系统）
@@ -692,6 +783,7 @@ func (c Config) Registry() *providers.Registry {
 				ReasoningEfforts: model.ReasoningEfforts,
 				Vision:           model.Vision,
 				ExtraBody:        model.requestParams(item.Kind),
+				Cost:             model.Cost.resolve(),
 			})
 		}
 		override := providers.Override{
@@ -702,6 +794,7 @@ func (c Config) Registry() *providers.Registry {
 			Models:       specs,
 			ExtraBody:    item.ExtraBody,
 			CacheControl: item.CacheControl.resolve(),
+			IncludeUsage: item.IncludeUsage,
 		}
 		if item.APIKeyEnv != "" {
 			env := item.APIKeyEnv

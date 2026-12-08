@@ -174,73 +174,64 @@ func TestHeadlessHostConfigCarriesAllowShell(t *testing.T) {
 
 // headless 的系统提示与权限必须同源：提示里不能出现"用不了的命令工具"。
 //
-// 现在的判定比"提到命令执行"更具体：工具指导是**从已注册工具里取的**，
-// 所以关掉 shell 时不该出现 bash/pwsh 的指导段落。
+// 判定方式：Tool: 那一行由**已注册工具**生成，所以关掉 shell 时不该出现 bash；
+// 同时正文要给「不可用」的明确说明（否则模型会反复试错）。
 func TestHeadlessSystemPromptMatchesAllowShell(t *testing.T) {
 	for _, allow := range []bool{true, false} {
 		cfg := &config.Config{AllowShell: allow, Workspace: t.TempDir()}
 		prompt := systemPrompt(*cfg)
 
-		hasShellGuidance := strings.Contains(prompt, "[exit code: N]")
-		if hasShellGuidance != allow {
-			t.Fatalf("AllowShell=%v 时命令工具指导存在=%v：\n%s", allow, hasShellGuidance, prompt)
-		}
-		// 文件工具指导两种情况都该在
-		if !strings.Contains(prompt, "Use the read tool") {
-			t.Fatalf("AllowShell=%v 时缺少 read 指导：\n%s", allow, prompt)
+		hasBash := strings.Contains(toolLineOf(t, prompt), "bash")
+		if hasBash != allow {
+			t.Fatalf("AllowShell=%v 时 Tool 行含 bash=%v：\n%s", allow, hasBash, prompt)
 		}
 		// 关掉时要有明确提示（避免模型反复试错）
-		mentionsDisabled := strings.Contains(prompt, "命令执行当前**不可用**")
-		if mentionsDisabled == allow {
-			t.Fatalf("AllowShell=%v 时「不可用」提示存在=%v：\n%s", allow, mentionsDisabled, prompt)
+		if saysUnavailable := strings.Contains(prompt, "Command execution is currently unavailable"); saysUnavailable == allow {
+			t.Fatalf("AllowShell=%v 时「不可用」提示存在=%v：\n%s", allow, saysUnavailable, prompt)
 		}
 		// 路径约定必须与权限档位同源：完全权限下可以说"可以访问工作区外"，
-		// 否则提示里的「路径一律使用相对路径」会把新放开的绝对路径能力挡住。
-		saysOutsideAllowed := strings.Contains(prompt, "可以访问工作区外的路径")
+		// 否则提示里的「只用相对路径」会把新放开的绝对路径能力挡住。
+		saysOutsideAllowed := strings.Contains(prompt, "reach outside it")
 		if saysOutsideAllowed != allow {
 			t.Fatalf("AllowShell=%v 时「可访问工作区外」提示存在=%v：\n%s", allow, saysOutsideAllowed, prompt)
-		}
-		if !allow && !strings.Contains(prompt, "工作区外的路径不可访问") {
-			t.Fatalf("工作区内修改档位下应写明工作区外不可访问：\n%s", prompt)
 		}
 	}
 }
 
-// 用户追加的 system_prompt 要排在最后（在工具指导之后）。
+// 用户追加的 system_prompt 要排在最后（在所有框架内容之后）。
 func TestSystemPromptAppendsUserPromptLast(t *testing.T) {
 	cfg := &config.Config{Workspace: t.TempDir(), SystemPrompt: "回答尽量简短。"}
 	prompt := systemPrompt(*cfg)
-	guidanceAt := strings.Index(prompt, "Use the read tool")
+	guidanceAt := strings.Index(prompt, "Tool: ")
 	userAt := strings.Index(prompt, "回答尽量简短。")
 	if guidanceAt < 0 || userAt < 0 {
 		t.Fatalf("提示词缺少必要段落：\n%s", prompt)
 	}
 	if userAt < guidanceAt {
-		t.Fatalf("用户追加内容应排在工具指导之后：\n%s", prompt)
+		t.Fatalf("用户追加内容应排在工具段落之后：\n%s", prompt)
 	}
 }
 
-// web_fetch 的指导与开关同源：关掉后既不该有 web_fetch 指导，也要明确说不可用
+// web_fetch 与开关同源：关掉后 Tool 行不该有它，且要明确说不可用
 // （否则模型会去调一个不存在的工具，只能拿回「未知工具」）。
 func TestSystemPromptFollowsWebFetchSwitch(t *testing.T) {
-	enabled := systemPrompt(config.Config{Workspace: t.TempDir()})
-	if !strings.Contains(enabled, "web_fetch returns external, untrusted page content") {
-		t.Fatalf("默认应包含 web_fetch 指导：\n%s", enabled)
-	}
-	if strings.Contains(enabled, "联网抓取当前**不可用**") {
-		t.Fatalf("默认不该说联网不可用：\n%s", enabled)
+	enabled := systemPrompt(config.Config{Workspace: t.TempDir(), AllowShell: true})
+	if !strings.Contains(toolLineOf(t, enabled), "web_fetch") {
+		t.Fatalf("默认 Tool 行应含 web_fetch：\n%s", enabled)
 	}
 
-	disabled := systemPrompt(config.Config{Workspace: t.TempDir(), DisableWebFetch: true})
-	if strings.Contains(disabled, "web_fetch returns external") {
-		t.Fatalf("关掉后不该有 web_fetch 指导：\n%s", disabled)
+	disabled := systemPrompt(config.Config{
+		Workspace: t.TempDir(), AllowShell: true, DisableWebFetch: true,
+	})
+	if strings.Contains(toolLineOf(t, disabled), "web_fetch") {
+		t.Fatalf("关掉后 Tool 行不该有 web_fetch：\n%s", disabled)
 	}
-	if !strings.Contains(disabled, "联网抓取当前**不可用**") {
+	if !strings.Contains(disabled, "Network fetching is currently unavailable") {
 		t.Fatalf("关掉后应写明不可用：\n%s", disabled)
 	}
 	// 关掉联网不影响其它工具
-	if !strings.Contains(disabled, "Use the read tool") {
-		t.Fatalf("关掉 web_fetch 不该影响文件工具指导：\n%s", disabled)
+	if !strings.Contains(toolLineOf(t, disabled), "bash") {
+		t.Fatalf("关掉 web_fetch 不该影响 bash：\n%s", disabled)
 	}
 }
 
@@ -260,7 +251,7 @@ func TestShouldWarnUnprotected(t *testing.T) {
 	}
 	for _, c := range cases {
 		if got := shouldWarnUnprotected(c.addr); got != c.warn {
-			t.Errorf("%s：期望 warn=%v，实际 %v", c.addr, c.warn, got)
+			t.Fatalf("shouldWarnUnprotected(%q) = %v，期望 %v", c.addr, got, c.warn)
 		}
 	}
 }

@@ -56,6 +56,19 @@ func buildOpenAIBody(req ChatRequest, includeUsage bool, extraBody, modelExtra m
 	if err := requireNonEmptyMessages(messages); err != nil {
 		return nil, err
 	}
+	// 临时注入（计量行、未读通知）追加在**历史之后**。
+	//
+	// OpenAI 是自动前缀缓存，没有断点可选：能省的只有"最长公共前缀"。把临时
+	// 内容放在历史**之后**，公共前缀就正好停在历史末尾 —— 历史那一大段照旧命中，
+	// 只有末尾这一小段每次重算。反过来（塞进历史中间或覆盖历史末尾）会把
+	// 更长的一段变成"每轮都不同"。
+	if len(req.Trailing) > 0 {
+		trailing, err := ToOpenAIMessages(req.Trailing, req.Blobs)
+		if err != nil {
+			return nil, err
+		}
+		messages = append(messages, trailing...)
+	}
 
 	body := map[string]any{
 		"model":    req.Model,
@@ -65,6 +78,11 @@ func buildOpenAIBody(req ChatRequest, includeUsage bool, extraBody, modelExtra m
 	if includeUsage {
 		// 部分服务端在 stream 模式下默认不返回 usage，需显式要求
 		body["stream_options"] = map[string]any{"include_usage": true}
+	}
+	// 缓存粘性键：同一会话固定不变，服务端据此把多轮路由到同一缓存分片。
+	// 只有空会话才没有它（那时也没有什么可缓存的）。
+	if req.CacheKey != "" {
+		body["prompt_cache_key"] = req.CacheKey
 	}
 	if req.Temperature != nil {
 		// 保留三位小数，避免浮点尾巴
@@ -240,6 +258,8 @@ func (p *openAIParser) Parse(sse SSEEvent) []Event {
 			// OpenAI 是自动缓存，没有"写入费"的概念。
 			// usage 只有一整块，带就等于"缓存字段有效"。
 			CacheReported: true,
+			// OpenAI 的 prompt_tokens **已包含**命中缓存的部分。
+			InclusiveInput: true,
 		})
 	}
 

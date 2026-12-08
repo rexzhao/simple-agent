@@ -42,10 +42,23 @@ func executorConfig(cfg *config.Config, runtime *appRuntime, selection providers
 		SystemPrompt: systemPrompt(*cfg),
 
 		// ---- 工具与权限（新增开关请加在 toolOptionsFor 里）----
-		AllowShell:    options.AllowShell,
-		WebFetch:      options.WebFetch,
-		Searcher:      options.Searcher,
-		MaxToolRounds: cfg.MaxToolRounds,
+		AllowShell: options.AllowShell,
+		WebFetch:   options.WebFetch,
+		Searcher:   options.Searcher,
+		// 最小工具表：**必须传下来**。
+		//
+		// 曾经漏了这一行，表现是：配置里 minimal_tools=true，但界面上照样
+		// 出现十几个工具 —— 因为这份 host.Config 是执行端构造工具表的入口，
+		// 没给值就等于 false。toolOptionsFor 里算出来的 Minimal 只用于
+		// 系统提示词（driver 侧的清单），于是提示词说"你只有 bash"、
+		// 界面却列着十几个工具，正好是这里注释警告的"两边不一致"。
+		MinimalTools: options.Minimal,
+		// 上下文编辑工具：让模型自己删消息 / 修剪工具输出。
+		// 真实可用性还要看会话有没有数据目录（没有就无处归档，工具不注册）。
+		ContextEditing: true,
+		MaxToolRounds:  cfg.MaxToolRounds,
+		// status_line 默认开启（配置零值 false 表示关），所以这里要显式给。
+		StatusLine: cfg.StatusLine,
 
 		// ---- 会话与存储 ----
 		Workspace: cfg.Workspace,
@@ -64,6 +77,8 @@ func executorConfig(cfg *config.Config, runtime *appRuntime, selection providers
 		EffortFor:     func(sel providers.Selection) string { return effortFor(runtime.registry, sel) },
 		VisionFor:     func(sel providers.Selection) bool { return visionFor(runtime.registry, sel) },
 		MaxOutputFor:  func(sel providers.Selection) int { return maxOutputFor(runtime.registry, sel) },
+		// 价格：没配价格的模型返回零值 → 不显示花费。
+		CostFor: func(sel providers.Selection) providers.ModelCost { return costFor(runtime.registry, sel) },
 		// 模型列表随 catalog 发给展示端：headless 也要给，否则远程端切不了模型。
 		Models: providerChoices(runtime.registry),
 	}
@@ -82,6 +97,8 @@ func toolOptionsFor(cfg *config.Config) tools.Options {
 		// web_search 需要 DeepSeek 的 Key（DEEPSEEK_API_KEY）：没配就不注册这个工具。
 		// 与 web_fetch 无关：抓取走普通 HTTP，不需要任何凭据。
 		Searcher: searchBackend(),
+		// 最小工具表：只留 shell（见 config.MinimalTools）。
+		Minimal: cfg.MinimalTools,
 	}
 }
 

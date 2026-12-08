@@ -153,6 +153,7 @@ var enTable = map[string]string{
 	"composer.usagePercent":       "Context %s / %s (%d%%)",
 	"composer.cacheHit":           "Cache %s%%",
 	"composer.cacheHint":          "%s of this prompt hit cache (of %s total)",
+	"composer.cost":               "Cost %s",
 	"composer.usageLabel":         "Context usage",
 	"composer.turns":              "Turns: %d",
 	"composer.steps":              "Steps: %d",
@@ -315,6 +316,12 @@ var enTable = map[string]string{
 	"notice.roundLimit":      "Reached the tool-call round limit (%d); this turn ended. You can keep sending messages.",
 	"notice.stillNearLimit":  "The last turn was too large; the context is still near the limit after compaction.",
 	"notice.defaultWindow":   "No context window is configured for this model; using 32k. Set context_window in the config.",
+
+	// Notes to the model (see the zh table for why they start with [harness]).
+	"harness.toolNoResult":     "[harness] this tool call has no result: the process stopped before it returned. Re-run it if still needed.",
+	"harness.toolStopped":      "[harness] the user stopped this turn: this tool call has no result and was aborted.",
+	"harness.turnInterrupted":  "[harness] your previous turn did not finish: the process stopped while writing the reply. What it had written is kept in the history and may be incomplete.",
+	"harness.roundInterrupted": "[harness] the previous request did not finish (the process stopped during it). Check how far it got before continuing.",
 
 	// Session / logs
 	"session.defaultTitle": "New Session",

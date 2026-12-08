@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"simple-agent/internal/conversation"
+	"simple-agent/internal/locale"
 	"simple-agent/internal/message"
 	"simple-agent/internal/providers"
 	"simple-agent/internal/render"
@@ -432,6 +433,19 @@ func (st *replayState) apply(event store.Event) {
 		}
 		// 整体替换（last-write-wins）：与 dsh 的 `todos` 投影同一语义。
 		conv.SetTodos(data.Todos)
+	case store.TypeContextEdit:
+		// 模型主动编辑上下文：顺序应用，最终得到编辑后的历史。
+		//
+		// 重放必须做这一步，否则重启后模型会看到自己删掉的内容又回来了 ——
+		// 而它在后续对话里是基于"已经删了"这件事做判断的。
+		var data ContextEditData
+		if err := event.Decode(&data); err != nil {
+			out.Warnings = append(out.Warnings, err.Error())
+			return
+		}
+		if err := applyContextEdit(conv, data); err != nil {
+			out.Warnings = append(out.Warnings, err.Error())
+		}
 	}
 }
 
@@ -660,7 +674,9 @@ func restorePending(conv *conversation.Conversation, out *Replayed) []*AskGroup 
 		}
 
 		// 执行工具时崩溃：agent 消息已经 complete 并带 tool_use，但结果没写
-		if providers.SettleUnfinishedToolCalls(msg.Message, "已中断：进程在执行工具时退出。") {
+		// 文案要带 [harness] 前缀：模型据此知道“这是框架在说话”，
+		// 而不是工具自己返回的结论（参照 FreeHand 的约定）。
+		if providers.SettleUnfinishedToolCalls(msg.Message, locale.Tr("harness.toolNoResult")) {
 			out.Warnings = append(out.Warnings, "有工具调用没有结果，已补记为「已中断」")
 			// 拆成单条 tool.result 事件（与 recordToolResults 的写法一致）
 			for _, result := range partResultRecords(msg.Message) {
@@ -672,10 +688,23 @@ func restorePending(conv *conversation.Conversation, out *Replayed) []*AskGroup 
 
 	// 有 output 但缺 turn.finished：内容已经完整，只差边界标记。
 	// 补上它，否则下次重放还会把它当成"中断"。
-	if out.OpenTurn.Round > 0 && turnHasOutput(conv, out.turnMessages, out.OpenTurn) {
-		out.Repairs = append(out.Repairs, store.MustEvent(store.TypeTurnFinished,
-			TurnEventData{Round: out.OpenTurn.Round, Turn: out.OpenTurn.Turn}))
-		out.Warnings = append(out.Warnings, "有一次请求已产出内容但缺少结束标记，已补记")
+	if out.OpenTurn.Round > 0 {
+		if turnHasOutput(conv, out.turnMessages, out.OpenTurn) {
+			// 内容已经完整，只差边界标记：补上，否则下次重放还会当成中断。
+			out.Repairs = append(out.Repairs, store.MustEvent(store.TypeTurnFinished,
+				TurnEventData{Round: out.OpenTurn.Round, Turn: out.OpenTurn.Turn}))
+			out.Warnings = append(out.Warnings, "有一次请求已产出内容但缺少结束标记，已补记")
+		} else {
+			// **没有 output**：流到一半就崩了。必须告诉模型，否则它会把那一轮
+			// 当成"已经答完"接着做。用**会话提示**而不是伪造一条用户消息：
+			// 后者会污染历史（模型以为用户真的说了那句），也会打断缓存前缀。
+			_, _ = conv.AddNotice(conversation.NoticeWarn, locale.Tr("harness.turnInterrupted"))
+			out.Warnings = append(out.Warnings, "有一次请求在生成中被中断，已记一条说明")
+			// **不清空 OpenTurn**：它是“有一次请求没走完”的唯一记录，
+			// 界面与后续诊断还要用；清了就看不出这件事发生过。
+			// （有 output 的情形走上面那支：那时内容已完整，只是缺标记，补上就算正常收尾。）
+			return groups
+		}
 		out.OpenTurn = TurnEventData{}
 	}
 
