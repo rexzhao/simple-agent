@@ -192,3 +192,70 @@ func TestStatusLineMidConversation(t *testing.T) {
 		t.Fatalf("正文应为 4 条，实际 %d：%v", contents, items)
 	}
 }
+
+// 用户消息**以 [status] 开头**时不能被当成计量行吞掉。
+//
+// 这是真实事故：用户在讨论这个功能，自然会打一句
+//
+//	「[status] 里面有什么内容？有没有执行时间？」
+//
+// 而兜底判据当时只比 "[status]" 前缀，于是这条消息被当成框架写的状态行 ——
+// 界面上**整条消失**，用户以为自己的话没发出去。
+//
+// 判据必须看结构：框架写的是 `[status] turn <数字> · step <数字> …`。
+func TestUserMessageStartingWithStatusTagIsNotSwallowed(t *testing.T) {
+	conv := conversation.New("ctx")
+	addUser(t, conv, "u1", "[status] 里面有什么内容？有没有执行时间？")
+	addUser(t, conv, "u2", "[status] turnabout is fair play") // 有 turn 但不是数字
+	addUser(t, conv, "u3", "[STATUS] uppercase is just text")
+
+	items := timeline.Build(conv.Entries(), true, false)
+	var contents, statuses int
+	for _, item := range items {
+		switch item.Kind {
+		case timeline.KindContent:
+			contents++
+		case timeline.KindStatus:
+			statuses++
+		}
+	}
+	if statuses != 0 {
+		t.Fatalf("这三条都是用户消息，不该有条目被判成计量行：%v", items)
+	}
+	if contents != 3 {
+		t.Fatalf("三条用户消息都该显示，实际只有 %d 条：%v", contents, items)
+	}
+}
+
+// 反过来：真正的计量行（含没有 Metadata 的旧日志）仍要认出来，
+// 否则回合边界会一直错。
+func TestStatusLineStructuralFallbackStillWorks(t *testing.T) {
+	conv := conversation.New("ctx")
+	addUser(t, conv, "u1", "问题")
+	addAgent(t, conv, "a1", "回答", conversation.Usage{})
+	// 没有 Metadata，只有内容 —— 模拟升级前写下的旧日志
+	if _, err := conv.AddMessage(message.Message{
+		MessageID: "s1",
+		Role:      message.RoleUser,
+		Parts:     []message.Part{message.NewTextPart("[status] turn 1 · step 3 · context 1,000 tokens")},
+	}, conversation.StatusComplete); err != nil {
+		t.Fatal(err)
+	}
+
+	items := timeline.Build(conv.Entries(), true, false)
+	var statuses, footers int
+	for _, item := range items {
+		switch item.Kind {
+		case timeline.KindStatus:
+			statuses++
+		case timeline.KindRoundFooter:
+			footers++
+		}
+	}
+	if statuses != 1 {
+		t.Fatalf("旧日志里的计量行应被认出来：%v", items)
+	}
+	if footers != 1 {
+		t.Fatalf("计量行结尾仍应生成回合结束行：%v", items)
+	}
+}

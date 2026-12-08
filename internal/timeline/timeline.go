@@ -123,8 +123,22 @@ type Item struct {
 // 于是一个回合可能是「组 → 旁白 → 组 → 回答」的样子。
 // isStatusMessage 判断一条消息是不是框架写入的计量行。
 //
-// 双判据：Metadata 标记（新消息都有）或内容前缀（旧日志里没有 Metadata）。
+// 双判据：Metadata 标记（新消息都有）或**结构特征**（旧日志里没有 Metadata）。
 // 只认 Metadata 的话，升级前写下的历史认不出来，那些会话的回合边界会一直错。
+//
+// ⚠️ 兜底**不能只比 "[status]" 前缀** —— 那是真实事故：
+//
+//	用户输入：「[status] 里面有什么内容？有没有执行时间？」
+//	旧判据：以 "[status]" 开头 → 判成计量行 → 这条用户消息**整个消失**
+//
+// 用户本来就在讨论这个功能，很自然会这么问一句。以框架写的那一行、和人
+// 打字的差别做判据才安全：计量行的固定开头是
+//
+//	[status] turn <数字> · step <数字> · ...
+//
+// 所以要求 `[status]` 之后紧跟 `turn <数字>`（再后面跟着 `step <数字>`）。
+// 人写的消息几乎不可能长成这个样子；万一真长成了，代价也只是这一条被
+// 弱化成系统行，而不是整条消失。
 func isStatusMessage(msg *message.Message) bool {
 	if msg == nil {
 		return false
@@ -133,11 +147,38 @@ func isStatusMessage(msg *message.Message) bool {
 		return true
 	}
 	for _, part := range msg.Parts {
-		if text, ok := part.AsText(); ok && strings.HasPrefix(strings.TrimSpace(text), "[status]") {
+		text, ok := part.AsText()
+		if !ok {
+			continue
+		}
+		if looksLikeStatusLine(text) {
 			return true
 		}
 	}
 	return false
+}
+
+// looksLikeStatusLine 判断文本是否是框架计量行的固定形态（见 isStatusMessage）。
+//
+// 认两种写法：`turn 3` 与 `turn 3 · step 5` 都算 —— 早期版本没有 step 字段，
+// 但 "turn <数字>" 这个骨架一直都在。
+func looksLikeStatusLine(text string) bool {
+	rest, ok := strings.CutPrefix(strings.TrimSpace(text), "[status]")
+	if !ok {
+		return false
+	}
+	rest = strings.TrimSpace(rest)
+	digits, ok := strings.CutPrefix(rest, "turn")
+	if !ok {
+		return false
+	}
+	digits = strings.TrimSpace(digits)
+	// "turn" 之后必须真的有数字（"turnabout" 这种不算）
+	end := 0
+	for end < len(digits) && digits[end] >= '0' && digits[end] <= '9' {
+		end++
+	}
+	return end > 0
 }
 
 func Build(entries []conversation.Entry, idle, running bool) []Item {

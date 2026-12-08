@@ -3,6 +3,7 @@ package driver_test
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"simple-agent/internal/conversation"
 	"simple-agent/internal/driver"
@@ -253,4 +254,39 @@ func textOf(msg message.Message) string {
 		}
 	}
 	return out.String()
+}
+
+// 落盘的计量行里必须真的有执行时间。
+//
+// 这条曾经是**死代码**：它写在 statusLineText 里，条件 `d.busy != BusyIdle`，
+// 而计量行是在 d.reset() 之后才写的 —— busy 早已是 Idle，那个分支从来没进去过。
+// 模型因此看不到"这件事已经花了多久"，缺少收敛的依据。
+func TestStatusLineCarriesElapsed(t *testing.T) {
+	d, conv := newStatusDriver(t, driver.Options{StatusLine: true})
+	runOneTurn(t, d, "问题", "回答")
+
+	statuses := statusMessages(conv)
+	if len(statuses) == 0 {
+		t.Fatal("应写一条计量行")
+	}
+	line := textOf(statuses[len(statuses)-1])
+	// runOneTurn 是瞬间完成的，耗时不足 1 秒 → 按设计省略
+	if strings.Contains(line, "elapsed") {
+		t.Fatalf("不足 1 秒不该显示耗时：%s", line)
+	}
+
+	// 直接验证带耗时的形态（真实回合都会超过 1 秒）
+	d2, conv2 := newStatusDriver(t, driver.Options{StatusLine: true})
+	startStream(t, mustSend(t, d2))
+	time.Sleep(1100 * time.Millisecond)
+	applyEvents(t, d2, currentStream(t, d2),
+		providers.Event{Kind: providers.EventText, Text: "答"},
+		providers.Event{Kind: providers.EventDone, StopReason: "stop"},
+	)
+	statuses2 := statusMessages(conv2)
+	line2 := textOf(statuses2[len(statuses2)-1])
+	t.Logf("计量行：%s", line2)
+	if !strings.Contains(line2, "elapsed") {
+		t.Fatalf("跑满 1 秒的回合，计量行应带执行时间：%s", line2)
+	}
 }

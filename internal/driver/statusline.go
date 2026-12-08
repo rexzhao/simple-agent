@@ -45,6 +45,11 @@ import (
 // 用量口径与界面状态条一致：上下文用 TokensInUse（有真实 usage 时以它为基线），
 // 累计值用 totalUsage（压缩后由快照接续，不会归零）。
 func (d *Driver) StatusLineText() string {
+	return d.statusLineText(0)
+}
+
+// statusLineText 是 StatusLineText 的实现；elapsed 是本回合耗时（0 = 未知/不显示）。
+func (d *Driver) statusLineText(elapsed time.Duration) string {
 	window := d.effectiveWindow()
 	context := d.TokensInUse()
 	contextPart := fmt.Sprintf("context %s", thousands(context))
@@ -88,11 +93,18 @@ func (d *Driver) StatusLineText() string {
 	if cost, ok := d.TotalCostUSD(); ok {
 		parts = append(parts, FormatCostUSD(cost))
 	}
-	// 会话总耗时（不是单轮）：与 FreeHand 的 "min elapsed" 同义。
-	if !d.roundStartedAt.IsZero() && d.busy != BusyIdle {
-		if elapsed := time.Since(d.roundStartedAt); elapsed > 0 {
-			parts = append(parts, fmt.Sprintf("%.1f min elapsed", elapsed.Minutes()))
-		}
+	// 本回合耗时：与 FreeHand 的 "min elapsed" 同义。
+	//
+	// elapsed 由调用方传入（见 appendStatusMessage：必须在本回合 reset 之前取，
+	// 否则永远算成 0）。这里**不再**去看 d.busy —— 走这条路的计量行是在回合
+	// 结束后才写的，那时 busy 必然已是 Idle，那个条件恒为假，执行时间从来没
+	// 出现过。
+	//
+	// 不足 1 秒显示 "0.0 min" 没有意义，直接省略。
+	if elapsed >= time.Minute {
+		parts = append(parts, fmt.Sprintf("%.1f min elapsed", elapsed.Minutes()))
+	} else if elapsed >= time.Second {
+		parts = append(parts, fmt.Sprintf("%ds elapsed", int(elapsed.Seconds())))
 	}
 	return strings.Join(parts, " · ")
 }
@@ -126,11 +138,11 @@ func (d *Driver) roundCostPerStep() (int, int) {
 //
 // 保留这个名字是为了与 buildRequest 的调用点一致；它现在**不**参与请求组装，
 // 而是在回合结束时被写成一条消息（见 appendStatusMessage）。
-func (d *Driver) statusLine() string {
+func (d *Driver) statusLine(elapsed time.Duration) string {
 	if !d.opts.StatusLine {
 		return ""
 	}
-	return d.StatusLineText()
+	return d.statusLineText(elapsed)
 }
 
 // totalInputOf 返回"喂进模型的全部输入 token"。

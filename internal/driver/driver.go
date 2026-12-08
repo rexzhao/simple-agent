@@ -1572,8 +1572,20 @@ func (d *Driver) StreamClosed(messageID string) []Effect {
 //
 // 角色用 RoleUser：两家协议都接受 user 文本。界面那"多出来的一条"由
 // MetadataStatus 标记解决 —— 渲染层据此可以选择不显示或弱化显示。
-func (d *Driver) appendStatusMessage() []Effect {
-	text := d.statusLine()
+// elapsed 是本回合的耗时，由调用方**在 reset 之前**算好传入。
+//
+// 为什么必须传参而不是在这里自己算：这个方法在 d.reset() **之后**才被调用，
+// 那时 busy 已经是 BusyIdle、roundStartedAt 也清零了 —— 早先这里写的是
+//
+//	if !d.roundStartedAt.IsZero() && d.busy != BusyIdle { … "min elapsed" }
+//
+// 条件恒为假，所以"执行时间"从来没有出现在任何一条落盘的计量行里（它原本是
+// 给实时状态条写的，那条路径 busy 才不是 Idle）。
+//
+// 模型需要这个数字判断"这件事已经做了多久、该不该收尾"：一个 180 步、
+// $0.20 的回合，看不到耗时它就没有收敛的依据。
+func (d *Driver) appendStatusMessage(elapsed time.Duration) []Effect {
+	text := d.statusLine(elapsed)
 	if text == "" {
 		return nil
 	}
@@ -1662,7 +1674,9 @@ func (d *Driver) finishStream(messageID, _ string) []Effect {
 		//
 		// 界面"多出来一条"的问题由消息类型解决（MetadataStatus）：渲染层可以选择
 		// 不显示或显示成弱化的系统行，所以它不是噪声。
-		effects = append(effects, d.appendStatusMessage()...)
+		// 耗时必须在 reset() **之前**取（reset 会清掉 roundStartedAt）
+		elapsed := time.Since(d.roundStartedAt)
+		effects = append(effects, d.appendStatusMessage(elapsed)...)
 		// **静默溢出**：网关没报错就接受了超限请求，但真实用量已经吃满窗口。
 		silentOverflow := d.effectiveWindow() > 0 &&
 			usage.InputTokens+usage.CacheReadTokens > d.effectiveWindow()
