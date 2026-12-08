@@ -76,9 +76,9 @@ func sessionUsaget(session *Session) *timeline.Usage {
 		OutputTokens:     u.OutputTokens,
 		CacheReadTokens:  u.CacheReadTokens,
 		CacheWriteTokens: u.CacheWriteTokens,
-		// Anthropic 的 input 不含缓存（要三者相加）；
-		// 其它协议 prompt_tokens 已含命中部分（分母就是 input）。
-		InputExcludesCache: u.CacheWriteTokens > 0,
+		// 口径直接问 driver，别在这里重新猜一遍
+		// （见 driver.Usage.InputExcludesCache）。
+		InputExcludesCache: u.InputExcludesCache(),
 	}
 }
 
@@ -181,7 +181,7 @@ func (a *App) renderRoundFooter(c *ui.Context, item chatItem) {
 					FontSize(11).TextColor(theme.TextMuted)
 			}
 		}
-	// 失败且"重发有意义"时，在按钮组前给一个「重试」文字按钮。
+		// 失败且"重发有意义"时，在按钮组前给一个「重试」文字按钮。
 		//
 		// 位置在这一行（不必展开看详情就能点）：网络断了的第一反应是
 		// 再试一次，不该逼用户先展开再找按钮。
@@ -234,8 +234,8 @@ func (a *App) renderRetryPending(c *ui.Context, item chatItem, theme *ui.Theme) 
 // 两者在结束时会对上（结束的瞬间 现在 ≈ FinishedAt）。
 func (a *App) renderLiveFooter(c *ui.Context, item chatItem, theme *ui.Theme) {
 	// 用实体圆点 + 强调色表示"在跑"：mygo 没有内建动画组件，
-// 与其画一个静态的"加载图标"（看着像卡住了），不如用颜色明确标示活动态
-// ——和侧栏会话行的状态点、todo 面板的 StateDot 是同一套做法。
+	// 与其画一个静态的"加载图标"（看着像卡住了），不如用颜色明确标示活动态
+	// ——和侧栏会话行的状态点、todo 面板的 StateDot 是同一套做法。
 	ui.Row(c).Gap(8).Padding(2, 2).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, "●").FontSize(9).TextColor(theme.Accent)
 		ui.Text(c, a.tr("turn.running")).FontSize(12).TextColor(theme.Accent)

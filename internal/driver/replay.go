@@ -47,6 +47,11 @@ type Replayed struct {
 	// 的真实请求。旧日志里本来就没有准确的累计数字，编不出来，
 	// 如实从零算比造一个假基线诚实。
 	TotalUsage Usage
+	// Protocol 是这个会话用的协议（openai-compatible / anthropic），空 = 未知。
+	//
+	// 用来还原用量的口径：两家协议的 input 语义不同，命中率的分母也不同。
+	// 旧日志没有这个字段 → 空 → 退回按数字推断（见 Usage.InputExcludesCache）。
+	Protocol providers.Kind
 
 	// RoundSeq 是日志里出现过的最大 roundId。
 	//
@@ -345,9 +350,18 @@ func (st *replayState) apply(event store.Event) {
 			out.Warnings = append(out.Warnings, err.Error())
 			return
 		}
-		out.Selection = providers.Selection{ProviderID: data.ProviderID, Model: data.Model}
+		out.Selection = providers.Selection{
+			ProviderID: data.ProviderID,
+			Model:      data.Model,
+			Kind:       providers.Kind(data.Protocol),
+		}
 		out.HasSelection = true
 		out.ReasoningEffort = data.ReasoningEffort
+		// 记下"这个会话用的是什么协议"：turn.finished 还原用量口径时要用。
+		// 旧日志没有 protocol 字段 → 空串 → 那时退回按数字推断。
+		if data.Protocol != "" {
+			out.Protocol = providers.Kind(data.Protocol)
+		}
 
 	case store.TypeSessionRenamed:
 		var data SessionRenamedData
@@ -406,6 +420,19 @@ func (st *replayState) apply(event store.Event) {
 		// （以前只有压缩快照存累计，于是"刚打开旧会话看不到命中率"）。
 		if data.Usage != nil {
 			used := data.Usage.toUsage()
+			// 落盘的 inclusive_input 是首选；但它**是后来才加的字段**，
+			// 旧日志里没有 → 零值 false → 会被当成 Anthropic 口径。
+			// 若这个会话的协议已知，就用它把口径摆正：
+			//   OpenAI   → input 已含命中（InclusiveInput = true）
+			//   Anthropic→ input 不含命中（false）
+			//
+			// 这是重放能拿到的最可靠证据（协议是会话本身的属性，
+			// 而用量数字在 read/input≈0.99 时两种口径都自洽）。
+			if out.Protocol == providers.KindOpenAI {
+				used.InclusiveInput = true
+			} else if out.Protocol == providers.KindAnthropic {
+				used.InclusiveInput = false
+			}
 			out.TotalUsage = addUsage(out.TotalUsage, used)
 			// 同时挂到**这一轮最后一条 agent 消息**上：回合结束行要显示
 			// 该轮的缓存命中率，不是整个会话的平均。

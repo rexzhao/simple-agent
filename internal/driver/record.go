@@ -84,8 +84,8 @@ type ToolResultRecord struct {
 // 展示端可按条缓存、分页只需按 seq 切。
 // 它与 tool_use 的关联靠 CallID（与 LLM 协议一致，并行工具完成顺序不影响配对）。
 type ToolResultData struct {
-	Round  int `json:"round"`
-	Turn   int `json:"turn"`
+	Round  int    `json:"round"`
+	Turn   int    `json:"turn"`
 	CallID string `json:"call_id"`
 	ToolResultRecord
 }
@@ -115,6 +115,14 @@ type SelectionChangedData struct {
 	Model      string `json:"model"`
 	// ReasoningEffort 是思考档位（"" 沿用模型配置，"off" 关闭）。
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	// Protocol 是这家 provider 的协议（"openai" / "anthropic"）。
+	//
+	// 必须落盘：缓存命中率的分母在两家协议下不同，而**光看用量数字无法
+	// 分辨**（read/input ≈ 0.99 时两种口径都自洽）。没有这个字段，重放
+	// 旧会话只能猜，猜错就是 99% 显示成 49%。
+	//
+	// 旧日志没有它 → 空串 → 退回按数字推断。
+	Protocol string `json:"protocol,omitempty"`
 }
 
 // SessionRenamedData 是 session.renamed 的载荷。
@@ -272,6 +280,7 @@ func recordSelectionWithEffort(sel providers.Selection, effort string) Effect {
 		ProviderID:      sel.ProviderID,
 		Model:           sel.Model,
 		ReasoningEffort: effort,
+		Protocol:        string(sel.Kind),
 	})
 }
 
@@ -471,10 +480,12 @@ func decodeExtra[T any](data map[string]any, key string) *T {
 }
 
 // webOf / searchOf / readOf / todoOf 读取各工具的结构化摘要。
-func webOf(data map[string]any) *tools.WebInfo    { return decodeExtra[tools.WebInfo](data, extraWeb) }
-func searchOf(data map[string]any) *tools.SearchInfo { return decodeExtra[tools.SearchInfo](data, extraSearch) }
-func readOf(data map[string]any) *tools.ReadInfo  { return decodeExtra[tools.ReadInfo](data, extraRead) }
-func todoOf(data map[string]any) *tools.TodoInfo  { return decodeExtra[tools.TodoInfo](data, extraTodo) }
+func webOf(data map[string]any) *tools.WebInfo { return decodeExtra[tools.WebInfo](data, extraWeb) }
+func searchOf(data map[string]any) *tools.SearchInfo {
+	return decodeExtra[tools.SearchInfo](data, extraSearch)
+}
+func readOf(data map[string]any) *tools.ReadInfo { return decodeExtra[tools.ReadInfo](data, extraRead) }
+func todoOf(data map[string]any) *tools.TodoInfo { return decodeExtra[tools.TodoInfo](data, extraTodo) }
 
 // imageInfoOf 读取 part 里的图片摘要（read_image / display_image）。
 //

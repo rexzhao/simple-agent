@@ -84,8 +84,17 @@ type Config struct {
 	//
 	// nil 或返回零值 = 没配价格 → 不显示花费、也不在计量行里注入 cost。
 	CostFor func(providers.Selection) providers.ModelCost
-	EffortFor    func(providers.Selection) string
-	VisionFor    func(providers.Selection) bool
+	// ProtocolFor 返回选中模型的**协议**（providers.KindOpenAI / KindAnthropic）。
+	//
+	// 为什么要传到 driver：缓存命中的分母在两家协议下不同（OpenAI 的
+	// prompt_tokens 已含命中，Anthropic 的 input_tokens 不含）。这个口径
+	// 必须跟着 selection.changed 一起落盘，否则重放旧会话时无从判断 ——
+	// 实测一个 OpenAI 会话重放后命中率从 99.01% 显示成 49.75%。
+	//
+	// nil 表示未知（测试、老配置）：那时退回按数字推断（见 driver.InputExcludesCache）。
+	ProtocolFor func(providers.Selection) providers.Kind
+	EffortFor   func(providers.Selection) string
+	VisionFor   func(providers.Selection) bool
 
 	DisableAutoCompact bool
 

@@ -593,9 +593,16 @@ func turnUsage(turn []*conversation.ChatEntry) *Usage {
 	if !found {
 		return nil
 	}
-	// Anthropic 会报告 cache_creation，它的 input 不含命中部分；
-	// 其余协议（DeepSeek/OpenAI 兼容）的 input 已含命中。
-	total.InputExcludesCache = total.CacheWriteTokens > 0
+	// 口径判定与 driver 那一份**必须一致**（timeline 包不依赖 driver，
+	// 所以逻辑在这里重写一遍，判据见 driver.Usage.InputExcludesCache）：
+	//
+	//   cache_write > 0        → 只可能是 Anthropic
+	//   input < read           → 必然不是 OpenAI 口径
+	//   否则                   → OpenAI（input 已含命中）
+	//
+	// 以前只写 `CacheWriteTokens > 0`：重放老日志时 OpenAI 会话的
+	// cache_write 恒为 0，于是被当成 Anthropic 口径，命中率显示成一半。
+	total.InputExcludesCache = total.CacheWriteTokens > 0 || total.InputTokens < total.CacheReadTokens
 	return &total
 }
 

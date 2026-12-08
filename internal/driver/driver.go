@@ -168,6 +168,51 @@ type Usage struct {
 	InclusiveInput bool
 }
 
+// InputExcludesCache 报告 InputTokens 是否**不含**缓存读写（= Anthropic 口径）。
+//
+// 这是整个项目里**唯一**的协议口径判定，界面、计量行、回合结束行都走它，
+// 不要再各自猜（以前散在三四处的 `CacheWriteTokens > 0` 就是这么分裂的）。
+//
+// 判据按可靠性排序：
+//
+//  1. **CacheWriteTokens > 0** → 只可能是 Anthropic。OpenAI 是自动缓存，
+//     没有"写入费"，它的解析器**从不**设置这个字段。
+//  2. **InputTokens < CacheReadTokens** → 必然不是 OpenAI 口径（命中的
+//     不可能比总输入还多），否则自相矛盾。
+//  3. **只有 1 和 2 都不成立时**才看 InclusiveInput 标志。
+//
+// ⚠️ 关键：**不能先用 InclusiveInput**。它是后来才加的字段，旧日志里没有，
+// 重放出来恒为零值 false —— 一律当成 Anthropic 口径。
+//
+// 真实事故：一个 OpenAI 会话 373M 输入、369M 命中（read/input = 0.99），
+// 重放后 InclusiveInput 丢失 → 按 Anthropic 相加 → 命中率显示 **49.75%**，
+// 真实值是 **99.01%**。跑一轮新请求后才"自己好起来"，因为实时路径的
+// 解析器会把标志重新设上。
+//
+// 为什么 3 放在最后还够用：两个数字都是 0 的会话走不到这里（read=0 时
+// 调用方返回 -1）；而**会话累计值**上，"走过 Anthropic 却 write 恒为 0"
+// 几乎不可能 —— 首次请求必然写缓存（cache_creation > 0）。反过来 OpenAI
+// 永远不会写 write。所以对累计值，前两条基本已经定了案。
+func (u Usage) InputExcludesCache() bool {
+	// 1. 写过缓存 → 只可能是 Anthropic
+	if u.CacheWriteTokens > 0 {
+		return true
+	}
+	// 2. 命中数超过总输入 → 必然不是 OpenAI 口径（自相矛盾）
+	if u.InputTokens < u.CacheReadTokens {
+		return true
+	}
+	// 3. 到这里：write == 0 且 read <= input。
+	//
+	// 对**会话累计值**，"走过 Anthropic 却 write 恒为 0"几乎不可能 ——
+	// 首次请求必然写缓存（cache_creation > 0）。所以按 OpenAI 口径算。
+	if u.CacheReadTokens > 0 {
+		return false
+	}
+	// 4. 没有命中数据，口径无关紧要（调用方会因 read<=0 提前返回）
+	return !u.InclusiveInput
+}
+
 // CacheHitBasisPoints 返回缓存命中率（万分比，0..9999）。
 //
 // 这是**界面与状态条共用的唯一口径**（uiapp 的回合结束行、状态条，以及
@@ -182,20 +227,17 @@ type Usage struct {
 //   - 老日志重放时这个字段没有落盘（UsageData 里没它），回放出来是零值；
 //   - 混过网关/协议切换的会话，累计值里的口径可能已经不一致。
 //
-// 所以再给一层"以数字自洽为准"的兜底：命中数不可能超过总输入。
-//   - InputTokens < CacheReadTokens → 必然**不是** OpenAI 口径（否则自相矛盾）
-//     → 按 Anthropic 相加；
-//   - 否则按 OpenAI 口径（分母 = input ≥ read，自洽）。
+// 所以再用两条**与标志无关**的证据兜底（见 InputExcludesCache）：
+//   - CacheWriteTokens > 0 → 只可能是 Anthropic（OpenAI 自动缓存没有写入费）；
+//   - InputTokens < CacheReadTokens → 必然不是 OpenAI 口径（否则自相矛盾）。
 //
-// 这正是"Anthropic 这一轮 cache_creation 恰好为 0"时最容易踩的坑：
-// 只看 CacheWriteTokens > 0，那一轮就会退回 OpenAI 公式，把命中数当成
-// 包在 input 里，算出离谱的命中率。
+// 两条都不成立时按 OpenAI 口径（分母 = input）。
 func (u Usage) CacheHitBasisPoints() int {
 	if u.CacheReadTokens <= 0 {
 		return -1
 	}
 	var total int
-	if !u.InclusiveInput || u.InputTokens < u.CacheReadTokens {
+	if u.InputExcludesCache() {
 		// Anthropic 口径：三者相加才是完整输入
 		total = u.CacheReadTokens + u.CacheWriteTokens + u.InputTokens
 	} else {
@@ -218,7 +260,7 @@ func (u Usage) CacheHitBasisPoints() int {
 // 口径同样按协议分派（见 CacheHitBasisPoints）。UI 拿它算命中率的分母，
 // 不再各自猜字段。
 func (u Usage) UnhitInputTokens() int {
-	if !u.InclusiveInput || u.InputTokens < u.CacheReadTokens {
+	if u.InputExcludesCache() {
 		return u.InputTokens + u.CacheWriteTokens
 	}
 	// OpenAI：input 已含命中部分，未命中 = input - 命中

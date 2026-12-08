@@ -134,8 +134,13 @@ func TestStatusFormattingHelpers(t *testing.T) {
 		InputTokens: 100, CacheReadTokens: 25, InclusiveInput: true}); got != 25 {
 		t.Fatalf("命中率应为 25%%：%d", got)
 	}
-	// Anthropic 口径（input 不含缓存）：25/(25+0+75) = 25%
-	if got := driver.CacheHitPercentForTest(driver.Usage{InputTokens: 75, CacheReadTokens: 25}); got != 25 {
+	// Anthropic 口径（input 不含缓存）：25/(25+10+65) = 25%
+	//
+	// 必须带上 CacheWriteTokens>0：会话累计值上"走过 Anthropic 却 write 恒为 0"
+	// 几乎不可能（首次请求必然写缓存）。只有 write=0 的会被判成 OpenAI 口径 ——
+	// 那正是我们想要的兜底（见 Usage.InputExcludesCache 的真实事故说明）。
+	if got := driver.CacheHitPercentForTest(driver.Usage{
+		InputTokens: 65, CacheReadTokens: 25, CacheWriteTokens: 10}); got != 25 {
 		t.Fatalf("Anthropic 口径命中率应为 25%%：%d", got)
 	}
 }

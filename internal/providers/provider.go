@@ -172,6 +172,14 @@ func (p ProviderConfig) ContextWindow(model string) int {
 type Selection struct {
 	ProviderID string `json:"provider_id"`
 	Model      string `json:"model"`
+	// Kind 是这家 provider 的协议族（KindOpenAI / KindAnthropic）。
+	//
+	// 由 host 在解析选中项时填上（见 host.Config.ProtocolFor）。driver 把它
+	// 记进 selection.changed，重放时据此还原"这套用量是哪家的口径" ——
+	// 光看数字分不出来（见 driver.Usage.InputExcludesCache）。
+	//
+	// 空串表示未知（测试里手搓的 Selection、老配置），调用方需自己兜底。
+	Kind Kind `json:"kind,omitempty"`
 }
 
 // ToolSpec 是传给模型的工具声明。

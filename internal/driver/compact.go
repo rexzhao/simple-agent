@@ -95,15 +95,28 @@ type UsageData struct {
 	Output     int `json:"output,omitempty"`
 	CacheRead  int `json:"cache_read,omitempty"`
 	CacheWrite int `json:"cache_write,omitempty"`
+	// InclusiveInput 记录**这套数字的口径**（见 driver.Usage.InclusiveInput）。
+	//
+	// 必须落盘：不存的话重放出来只能是零值 false，也就是一律按"Anthropic
+	// 口径"（input 不含命中）来算。对 OpenAI 会话就是灾难 —— 实测一个
+	// 373M 输入的会话，命中率从真实的 99.01% 显示成 49.75%（分母把命中
+	// 部分算了两遍）。
+	//
+	// 旧日志没有这个字段 → 零值 false，行为与加字段之前一致（不会更糟），
+	// 再由 Usage.CacheHitBasisPoints 的兜底判据救回来。
+	//
+	// 用 omitempty 所以 false 不写：OpenAI 的会话才写 true，日志体积不变。
+	InclusiveInput bool `json:"inclusive_input,omitempty"`
 }
 
 // toUsageData 把内部用量转成日志格式。
 func toUsageData(usage Usage) UsageData {
 	return UsageData{
-		Input:      usage.InputTokens,
-		Output:     usage.OutputTokens,
-		CacheRead:  usage.CacheReadTokens,
-		CacheWrite: usage.CacheWriteTokens,
+		Input:          usage.InputTokens,
+		Output:         usage.OutputTokens,
+		CacheRead:      usage.CacheReadTokens,
+		CacheWrite:     usage.CacheWriteTokens,
+		InclusiveInput: usage.InclusiveInput,
 	}
 }
 
@@ -114,6 +127,7 @@ func (u UsageData) toUsage() Usage {
 		OutputTokens:     u.Output,
 		CacheReadTokens:  u.CacheRead,
 		CacheWriteTokens: u.CacheWrite,
+		InclusiveInput:   u.InclusiveInput,
 	}
 }
 

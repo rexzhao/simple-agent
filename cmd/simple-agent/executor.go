@@ -79,6 +79,8 @@ func executorConfig(cfg *config.Config, runtime *appRuntime, selection providers
 		MaxOutputFor:  func(sel providers.Selection) int { return maxOutputFor(runtime.registry, sel) },
 		// 价格：没配价格的模型返回零值 → 不显示花费。
 		CostFor: func(sel providers.Selection) providers.ModelCost { return costFor(runtime.registry, sel) },
+		// 协议：随 selection.changed 落盘，重放时才知道用量的口径（见 host.Config.ProtocolFor）。
+		ProtocolFor: func(sel providers.Selection) providers.Kind { return protocolFor(runtime.registry, sel) },
 		// 模型列表随 catalog 发给展示端：headless 也要给，否则远程端切不了模型。
 		Models: providerChoices(runtime.registry),
 	}

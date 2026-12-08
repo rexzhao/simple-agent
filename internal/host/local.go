@@ -959,6 +959,14 @@ func (l *Local) driverOptionsSpec(sel providers.Selection, workspace string, noS
 	if noSpawn {
 		role = tools.RoleChild
 	}
+	// 把协议填进 Selection：driver 会把它记进 selection.changed，重放时
+	// 才能还原"这套用量是哪家口径"（见 host.Config.ProtocolFor）。
+	//
+	// 只在这个入口填，不散到各个调用点：漏一个就会出现"同一个会话里
+	// 几次 selection.changed 有的带协议有的不带"。
+	if sel.Kind == "" && l.cfg.ProtocolFor != nil {
+		sel.Kind = l.cfg.ProtocolFor(sel)
+	}
 	return driver.Options{
 		Selection:    sel,
 		SystemPrompt: l.cfg.SystemPrompt,

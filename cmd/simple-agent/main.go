@@ -802,6 +802,23 @@ func costFor(registry *providers.Registry, sel providers.Selection) providers.Mo
 	return providers.ModelCost{}
 }
 
+// protocolFor 返回这家 provider 的协议族（openai-compatible / anthropic）。
+//
+// 用途见 host.Config.ProtocolFor：缓存命中率的分母在两家协议下不同，
+// 这个口径要跟着 selection.changed 落盘，重放旧会话才判得准。
+//
+// 查不到时返回空串 = 未知，调用方（driver）会退回按数字推断。
+func protocolFor(registry *providers.Registry, sel providers.Selection) providers.Kind {
+	if registry == nil {
+		return ""
+	}
+	entry, ok := registry.Get(sel.ProviderID)
+	if !ok {
+		return ""
+	}
+	return entry.Config.Kind
+}
+
 // visionFor 返回某模型是否支持图片（未配置 = 不支持）。
 func visionFor(registry *providers.Registry, sel providers.Selection) bool {
 	if registry == nil {
